@@ -25,8 +25,9 @@ void RenderingSystem::Initialize(ID3D12Device* device, UINT width, UINT height) 
     rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
     device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&m_gbufferRtvHeap));
 
-    m_shadowSrvSlot = GBuffer::GB_COUNT + 3;   
-    const UINT kTotalDescriptors = GBuffer::GB_COUNT + 3 + 1 + 1 + 2 + 1;
+    m_shadowSrvSlot = GBuffer::GB_COUNT + 3; 
+    const UINT kTotalDescriptors = GBuffer::GB_COUNT + 3 + 1 + 1
+        + kHistorySRVCount + 1 + 4; 
 
     D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc = {};
     srvHeapDesc.NumDescriptors = kTotalDescriptors;
@@ -62,11 +63,10 @@ void RenderingSystem::Initialize(ID3D12Device* device, UINT width, UINT height) 
 
     Light sunLight;
     sunLight.type = LightType::Directional;
-    sunLight.direction = XMFLOAT3(0.6f, -0.25f, 0.4f);  
+    sunLight.direction = XMFLOAT3(0.6f, -0.25f, 0.4f); 
     sunLight.color = XMFLOAT4(1.0f, 0.9f, 0.7f, 1.0f);  
     sunLight.intensity = 2.5f;
     AddLight(sunLight);
-
 
 
     m_globalIntensity = 0.1f;
@@ -76,10 +76,8 @@ void RenderingSystem::Initialize(ID3D12Device* device, UINT width, UINT height) 
 void RenderingSystem::CreateIBLResources(ID3D12Device* device,
     ID3D12GraphicsCommandList* cmdList)
 {
-   
     const UINT iblBase = GBuffer::GB_COUNT;  
-    UINT srvSize = m_srvDescriptorSize;       
-
+    UINT srvSize = m_srvDescriptorSize;  
     auto loadDDS = [&](const wchar_t* path,
         ComPtr<ID3D12Resource>& outTexture,
         std::unique_ptr<uint8_t[]>& outDdsData,
@@ -371,8 +369,8 @@ Texture2DArray ShadowMap : register(t7);
 SamplerComparisonState ShadowSampler : register(s2);
 SamplerState DepthReadSampler : register(s3);
 
-SamplerState LinearSampler : register(s0);      // GBuffer (point)
-SamplerState IBLSampler    : register(s1);      // IBL (linear, для кубомапов)
+SamplerState LinearSampler : register(s0);      
+SamplerState IBLSampler    : register(s1);  
 
 struct LightData {
     float4 position_type;
@@ -393,7 +391,6 @@ cbuffer LightCB : register(b0) {
 
 static const float PI = 3.14159265359;
 
-// --- Cook-Torrance BRDF ---
 float D_GGX(float NdotH, float roughness) {
     float a  = roughness * roughness;
     float a2 = a * a;
@@ -440,34 +437,27 @@ float3 CookTorrance(float3 N, float3 V, float3 L, float3 radiance,
     return (kD * albedo / PI + specular) * radiance * NdotL;
 }
 
-// --- Split-sum IBL ---
 float3 IBL(float3 N, float3 V, float3 albedo, float roughness, float metallic) {
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
     float3 R  = reflect(-V, N);
     float  NdotV = saturate(dot(N, V)) + 1e-4;
 
-    // Diffuse: irradiance map
     float3 irradiance = IrradianceMap.Sample(IBLSampler, N).rgb;
 
-    // Specular: prefiltered map (mip = roughness)
-    // У prefiltered 12 mips, значит max LOD = 11.
     float maxMip = 11.0;
     float mip = roughness * maxMip;
     float3 prefilteredColor = PrefilteredMap.SampleLevel(IBLSampler, R, mip).rgb * 4.0;
 
-    // BRDF LUT
     float2 brdf = BRDF_LUT.Sample(IBLSampler, float2(NdotV, roughness)).rg;
 
     float3 specular = prefilteredColor * (F0 * brdf.x + brdf.y);
 
-    // kD
     float3 F  = F_Schlick(NdotV, F0);
     float3 kD = (1.0 - F) * (1.0 - metallic);
 
     return kD * albedo * irradiance + specular;
 }
 
-// ==== Тени ====
 int SelectCascade(float viewDepth) {
     if (viewDepth < cascadeSplits.x) return 0;
     if (viewDepth < cascadeSplits.y) return 1;
@@ -558,7 +548,6 @@ for (uint i = 0; i < lightCount; i++) {
     if (type == 1) {
         L = normalize(-lights[i].direction.xyz);
 
-        
         if (i == 0) {
             float viewDepth = length(worldPos.xyz - cameraPos.xyz);
             int cascade = SelectCascade(viewDepth);
@@ -574,7 +563,6 @@ for (uint i = 0; i < lightCount; i++) {
     }
 
 
-    
     float3 radiance = lights[i].color_intensity.rgb *
                       lights[i].color_intensity.a * attenuation;
 
@@ -595,8 +583,7 @@ for (uint i = 0; i < lightCount; i++) {
     float3 color = ambient + Lo;
 
     if (dot(worldPos.xyz, worldPos.xyz) < 0.0001) {
-        // Мягкий градиент: сверху светлее, снизу темнее
-        float2 uv = position.xy / float2(1024.0, 768.0);   // хардкод разрешения
+        float2 uv = position.xy / float2(1024.0, 768.0);  
         float3 skyTop    = float3(0.15, 0.20, 0.30);
         float3 skyBottom = float3(0.03, 0.03, 0.05);
         float3 bg = lerp(skyBottom, skyTop, 1.0 - uv.y);
@@ -682,7 +669,7 @@ for (uint i = 0; i < lightCount; i++) {
     ibSampler.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE;
     ibSampler.MinLOD = 0;
     ibSampler.MaxLOD = D3D12_FLOAT32_MAX;
-    ibSampler.ShaderRegister = 1;   
+    ibSampler.ShaderRegister = 1;  
     ibSampler.RegisterSpace = 0;
     ibSampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
@@ -697,7 +684,7 @@ for (uint i = 0; i < lightCount; i++) {
     shadowCmpSampler.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE;
     shadowCmpSampler.MinLOD = 0;
     shadowCmpSampler.MaxLOD = 0;
-    shadowCmpSampler.ShaderRegister = 2;  
+    shadowCmpSampler.ShaderRegister = 2;   
     shadowCmpSampler.RegisterSpace = 0;
     shadowCmpSampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
@@ -712,7 +699,7 @@ for (uint i = 0; i < lightCount; i++) {
     depthReadSampler.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE;
     depthReadSampler.MinLOD = 0;
     depthReadSampler.MaxLOD = 0;
-    depthReadSampler.ShaderRegister = 3;   
+    depthReadSampler.ShaderRegister = 3;  
     depthReadSampler.RegisterSpace = 0;
     depthReadSampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
@@ -1042,7 +1029,6 @@ void RenderingSystem::CreateLightVisPipeline(ID3D12Device* device) {
         float4 clip = mul(float4(lightPos.xyz, 1.0), viewProj);
 
         VSOut o;
-        // Отсечение, если за камерой
         if (clip.w <= 0.001) {
             o.pos   = float4(0, 0, -2, 1);
             o.local = float2(0, 0);
@@ -1117,7 +1103,7 @@ void RenderingSystem::CreateLightVisPipeline(ID3D12Device* device) {
     pso.pRootSignature = m_lightVisRootSig.Get();
     pso.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
     pso.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
-    pso.InputLayout = { nullptr, 0 };  
+    pso.InputLayout = { nullptr, 0 }; 
     pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     pso.NumRenderTargets = 1;
     pso.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -1291,7 +1277,6 @@ void RenderingSystem::EnsureShadowSRV(ID3D12Device* device,
 void RenderingSystem::CreateLightingColorTarget(ID3D12Device* device,
     UINT width, UINT height) {
     m_lightingColor.Reset();
-
     D3D12_HEAP_PROPERTIES heapProps = {};
     heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
 
@@ -1351,7 +1336,6 @@ void RenderingSystem::CreateLightingColorTarget(ID3D12Device* device,
 }
 
 
-
 void RenderingSystem::CreateBlitPipeline(ID3D12Device* device) {
     static const char* vsCode = R"(
         struct VSInput {
@@ -1378,7 +1362,6 @@ void RenderingSystem::CreateBlitPipeline(ID3D12Device* device) {
             float2 uv = pos.xy / float2(1024.0, 768.0);
             float3 color = SourceHDR.SampleLevel(LinearClamp, uv, 0).rgb;
 
-            // ACES Filmic tonemap (Narkowicz approximation)
             const float a = 2.51;
             const float b = 0.03;
             const float c = 2.43;
@@ -1387,7 +1370,6 @@ void RenderingSystem::CreateBlitPipeline(ID3D12Device* device) {
             float3 mapped = saturate((color * (a * color + b)) /
                                      (color * (c * color + d) + e));
 
-            // Gamma 2.2
             float3 gamma = pow(mapped, float3(1.0/2.2, 1.0/2.2, 1.0/2.2));
             return float4(gamma, 1.0);
         }
@@ -1508,24 +1490,23 @@ void RenderingSystem::BlitToBackBuffer(ID3D12GraphicsCommandList* cmdList,
 
 
 void RenderingSystem::EnsureHistorySRVs(ID3D12Device* device,
-    ID3D12Resource* history0,
-    ID3D12Resource* history1) {
-    ID3D12Resource* resources[2] = { history0, history1 };
-    const UINT slots[2] = { 10, 11 };
+    ID3D12Resource* const* history, int count) {
+    if (count > kHistorySRVCount) count = kHistorySRVCount;
+    const UINT baseSlot = 10;
 
-    for (int i = 0; i < 2; ++i) {
-        if (!resources[i]) continue;
+    for (int i = 0; i < count; ++i) {
+        if (!history[i]) continue;
         if (m_historySRVCreated[i] &&
-            m_historySRVResource[i].Get() == resources[i]) {
+            m_historySRVResource[i].Get() == history[i]) {
             continue;
         }
 
-        m_historySRVResource[i] = resources[i];
+        m_historySRVResource[i] = history[i];
         m_historySRVCreated[i] = true;
 
         D3D12_CPU_DESCRIPTOR_HANDLE h =
             m_gbufferSrvHeap->GetCPUDescriptorHandleForHeapStart();
-        h.ptr += (UINT64)slots[i] * m_srvDescriptorSize;
+        h.ptr += (UINT64)(baseSlot + i) * m_srvDescriptorSize;
 
         D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
         sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -1534,10 +1515,11 @@ void RenderingSystem::EnsureHistorySRVs(ID3D12Device* device,
         sd.Texture2D.MipLevels = 1;
         sd.Texture2D.MostDetailedMip = 0;
 
-        device->CreateShaderResourceView(resources[i], &sd, h);
+        device->CreateShaderResourceView(history[i], &sd, h);
 
         char buf[128];
-        sprintf_s(buf, "[RS] History SRV created at slot %u\n", slots[i]);
+        sprintf_s(buf, "[RS] History SRV slot %u (i=%d)\n",
+            (unsigned)(baseSlot + i), i);
         OutputDebugStringA(buf);
     }
 }
@@ -1550,7 +1532,7 @@ void RenderingSystem::EnsureVelocitySRV(ID3D12Device* device,
 
     m_velocitySRVResource = velocityResource;
 
-    const UINT velocitySlot = 12;
+    const UINT velocitySlot = 20;
 
     D3D12_CPU_DESCRIPTOR_HANDLE h =
         m_gbufferSrvHeap->GetCPUDescriptorHandleForHeapStart();

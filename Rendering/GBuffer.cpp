@@ -26,8 +26,6 @@ void GBuffer::Initialize(ID3D12Device* device, UINT width, UINT height) {
         heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
         heapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
         heapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-        //heapProps.CreationNodeMask = 1;
-        //heapProps.VisibleNodeMask = 1;
 
         D3D12_RESOURCE_DESC desc = {};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -72,13 +70,11 @@ void GBuffer::CreateDescriptors(ID3D12Device* device,
     };
 
     for (int i = 0; i < GB_COUNT; ++i) {
-        // Создаем RTV для каждой текстуры GBuffer
         D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle;
         rtvHandle.ptr = rtvStart.ptr + i * rtvDescriptorSize;
         device->CreateRenderTargetView(m_resources[i].Get(), nullptr, rtvHandle);
         m_rtvHandles[i] = rtvHandle;
 
-        // Создаем SRV для каждой текстуры GBuffer
         D3D12_CPU_DESCRIPTOR_HANDLE srvHandle;
         srvHandle.ptr = srvStart.ptr + i * srvDescriptorSize;
 
@@ -94,7 +90,6 @@ void GBuffer::CreateDescriptors(ID3D12Device* device,
         device->CreateShaderResourceView(m_resources[i].Get(), &srvDesc, srvHandle);
         m_srvHandles[i] = srvHandle;
 
-        // Сохраняем GPU дескриптор, используя переданный srvHeap
         D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle = srvHeap->GetGPUDescriptorHandleForHeapStart();
         m_gpuSrvHandles[i].ptr = gpuHandle.ptr + i * srvDescriptorSize;
     }

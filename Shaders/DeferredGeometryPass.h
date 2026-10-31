@@ -3,15 +3,15 @@
 namespace Shaders {
     static const char* GeometryVS = R"(
         cbuffer SceneConstantBuffer : register(b0) {
-            float4x4 worldViewProj;         // 64
-            float4x4 world;                 // 64
-            float4x4 prevWorldViewProj;     // 64
-            float2   textureScale;          // 8
-            float2   textureOffset;         // 8
-            float4   materialFactor;        // 16
-            float4   terrainAnim;           // 16
-            float2   invResolution;         // 8
-            float2   padding;               // 8
+            float4x4 worldViewProj;      
+            float4x4 world;             
+            float4x4 prevWorldViewProj;    
+            float2   textureScale;        
+            float2   textureOffset;      
+            float4   materialFactor;        
+            float4   terrainAnim;        
+            float2   invResolution;    
+            float2   padding;        
         }
 
         struct VSInput {
@@ -22,7 +22,7 @@ namespace Shaders {
 
         struct VSOutput {
             float4 position     : SV_POSITION;
-            float4 prevPosition : TEXCOORD3;   // clip-space (не NDC)
+            float4 prevPosition : TEXCOORD3;
             float3 worldPos     : TEXCOORD0;
             float3 normal       : TEXCOORD1;
             float2 texcoord     : TEXCOORD2;
@@ -38,7 +38,7 @@ namespace Shaders {
             float4 worldPos = mul(localPos, world);
             output.worldPos = worldPos.xyz;
             output.position = mul(localPos, worldViewProj);
-            output.prevPosition = mul(localPos, prevWorldViewProj);   // НОВОЕ
+            output.prevPosition = mul(localPos, prevWorldViewProj);  
             output.normal = mul(float4(input.normal, 0.0f), world).xyz;
             output.texcoord = input.texcoord * textureScale + textureOffset;
             return output;
@@ -48,15 +48,15 @@ namespace Shaders {
     static const char* GeometryPS = R"(
 
         cbuffer SceneConstantBuffer : register(b0) {
-            float4x4 worldViewProj;         // 64
-            float4x4 world;                 // 64
-            float4x4 prevWorldViewProj;     // 64
-            float2   textureScale;          // 8
-            float2   textureOffset;         // 8
-            float4   materialFactor;        // 16
-            float4   terrainAnim;           // 16
-            float2   invResolution;         // 8
-            float2   padding;               // 8
+            float4x4 worldViewProj;        
+            float4x4 world;                 
+            float4x4 prevWorldViewProj;    
+            float2   textureScale;        
+            float2   textureOffset;        
+            float4   materialFactor;    
+            float4   terrainAnim;           
+            float2   invResolution;     
+            float2   padding;             
         }
 
         struct PSInput {
@@ -88,7 +88,6 @@ namespace Shaders {
 
             float4 texColor = AlbedoTexture.Sample(LinearSampler, input.texcoord);
 
-            // ==== Анимация цвета террейна ====
             float3 tint = float3(1.0, 1.0, 1.0);
             if (terrainAnim.w > 0.5) {
                 float t = terrainAnim.z;
@@ -117,12 +116,10 @@ namespace Shaders {
 
             output.pbr = float4(roughness, metallic, ao, 1.0f);
 
-            // ==== Motion Vectors ====
             float2 currentUV = input.position.xy * invResolution;
 
             if (input.prevPosition.w > 1e-6) {
                 float2 prevNdc = input.prevPosition.xy / input.prevPosition.w;
-                // D3D12 NDC: Y вниз, UV: Y вверх → flip
                 float2 prevUV = float2(prevNdc.x * 0.5 + 0.5,
                                       -prevNdc.y * 0.5 + 0.5);
                 output.velocity = currentUV - prevUV;

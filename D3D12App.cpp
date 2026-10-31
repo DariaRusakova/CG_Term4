@@ -88,11 +88,11 @@ static SceneObject CreateUVSphere(float radius, int segments, int rings) {
 
     for (int y = 0; y <= rings; ++y) {
         float v = (float)y / rings;
-        float phi = v * XM_PI;   // 0..PI
+        float phi = v * XM_PI; 
 
         for (int x = 0; x <= segments; ++x) {
             float u = (float)x / segments;
-            float theta = u * XM_2PI;   // 0..2PI
+            float theta = u * XM_2PI;  
 
             float px = radius * sinf(phi) * cosf(theta);
             float py = radius * cosf(phi);
@@ -392,23 +392,22 @@ bool D3D12App::Initialize(HWND hwnd) {
                 m_srvHeap->GetCPUDescriptorHandleForHeapStart();
 
             const int resIndices[5] = {
-                -1,                       // [0] = atlas (по SRV-слоту, не по текстуре)
-                m_defaultWhiteTexIndex,   // [1] = white roughness
-                m_defaultBlackTexIndex,   // [2] = black metallic
-                m_defaultWhiteTexIndex,   // [3] = white ao
-                m_defaultWhiteTexIndex,   // [4] = white normal
+                -1,                    
+                m_defaultWhiteTexIndex,  
+                m_defaultBlackTexIndex,  
+                m_defaultWhiteTexIndex, 
+                m_defaultWhiteTexIndex,  
             };
 
 
             const UINT blockBase = m_srvHeapUsed;
 
-            // [0] — atlas
             {
                 D3D12_CPU_DESCRIPTOR_HANDLE h = heapStart;
                 h.ptr += (UINT64)(blockBase + 0) * m_srvDescriptorSize;
 
                 D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-                srvDesc.Format = m_textures.back().format;   // atlas — последний в m_textures
+                srvDesc.Format = m_textures.back().format;  
                 srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                 srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                 srvDesc.Texture2D.MipLevels = 1;
@@ -417,7 +416,6 @@ bool D3D12App::Initialize(HWND hwnd) {
                     m_textures.back().resource.Get(), &srvDesc, h);
             }
 
-            // [1..4] — дефолтные текстуры
             for (int i = 1; i < 5; ++i) {
                 D3D12_CPU_DESCRIPTOR_HANDLE h = heapStart;
                 h.ptr += (UINT64)(blockBase + i) * m_srvDescriptorSize;
@@ -467,7 +465,6 @@ bool D3D12App::Initialize(HWND hwnd) {
             sprintf_s(buf, "[QuadTree] terrain mesh count = %u\n", m_terrainMeshCount);
             OutputDebugStringA(buf);
 
-            // Загружаем VB/IB для всех узлов дерева
             for (auto& obj : m_objects) {
                 if (!obj.vertices.empty()) CreateMeshBuffers(obj);
             }
@@ -482,7 +479,6 @@ bool D3D12App::Initialize(HWND hwnd) {
 
         m_renderingSystem->CreateIBLResources(m_device.Get(), m_commandList.Get());
 
-       
         ThrowIfFailed(m_commandList->Close());
         ID3D12CommandList* lists[] = { m_commandList.Get() };
         m_commandQueue->ExecuteCommandLists(1, lists);
@@ -902,10 +898,13 @@ void D3D12App::RenderFrame() {
             float fps = 1.0f / std::max(0.0001f, s_smoothedDt);
             sprintf_s(title,
                 "Terrain LOD - visible: %u   culled: %u   "
-                "TAA: %s   Anim: %s   T: %.1f   FPS: %.1f",
+                "TAA: %s   Trail: %s (%d/%d)   Anim: %s   T: %.1f   FPS: %.1f",
                 terrainVisible,
                 culledCount,
                 IsTAAEnabled() ? "ON" : "OFF",
+                IsSuperSamplingEnabled() ? "ON" : "OFF",
+                m_taa ? m_taa->GetAccumSampleCount() : 0,
+                TAASystem::kMaxAccumSamples,
                 IsTerrainAnimEnabled() ? "ON" : "OFF",
                 m_totalTime,
                 fps);
@@ -927,20 +926,22 @@ void D3D12App::RenderFrame() {
             m_renderingSystem->GetLightingColorSRVGPUHandle();
 
         if (m_taa && m_taa->IsEnabled()) {
+            ID3D12Resource* hist[TAASystem::kHistoryCount];
+            for (int i = 0; i < TAASystem::kHistoryCount; ++i)
+                hist[i] = m_taa->GetHistoryResource(i);
+
             m_renderingSystem->EnsureHistorySRVs(
-                m_device.Get(),
-                m_taa->GetHistoryResource(0),
-                m_taa->GetHistoryResource(1));
+                m_device.Get(), hist, TAASystem::kHistoryCount);
 
             D3D12_GPU_DESCRIPTOR_HANDLE gpuStart =
                 m_renderingSystem->GetGbufferSrvHeapGPUStart();
 
-            D3D12_GPU_DESCRIPTOR_HANDLE hist0 = gpuStart;
-            hist0.ptr += (UINT64)10 * m_srvDescriptorSize;
-            D3D12_GPU_DESCRIPTOR_HANDLE hist1 = gpuStart;
-            hist1.ptr += (UINT64)11 * m_srvDescriptorSize;
-
-            m_taa->SetHistorySRVSlots(hist0, hist1);
+            D3D12_GPU_DESCRIPTOR_HANDLE histSlots[TAASystem::kHistoryCount];
+            for (int i = 0; i < TAASystem::kHistoryCount; ++i) {
+                histSlots[i] = gpuStart;
+                histSlots[i].ptr += (UINT64)(10 + i) * m_srvDescriptorSize;
+            }
+            m_taa->SetHistorySRVSlots(histSlots, TAASystem::kHistoryCount);
 
             D3D12_GPU_DESCRIPTOR_HANDLE velocitySRV =
                 m_renderingSystem->GetVelocitySRVGPU();
@@ -950,8 +951,9 @@ void D3D12App::RenderFrame() {
                 m_renderingSystem->GetLightingColorSRVGPUHandle(),
                 velocitySRV);
 
-            sourceSRV = m_taa->GetHistorySRVGPU(
-                m_taa->GetCurrentHistoryIndex());
+            int justWritten = (m_taa->GetCurrentHistoryIndex()
+                + TAASystem::kHistoryCount - 1) % TAASystem::kHistoryCount;
+            sourceSRV = m_taa->GetHistorySRVGPU(justWritten);
         }
 
         {
@@ -1083,12 +1085,15 @@ void D3D12App::OnKeyDown(WPARAM wParam) {
     case 'G':
         ToggleTerrainAnim();
         break;
+    case 'H':
+        ToggleSuperSampling();
+        break;
     case VK_SPACE: {
         if (m_shootCooldown > 0.0f) break;
 
         XMFLOAT3 camPos = m_camera.GetPosition();
 
-        const float aimHeight = 2.0f;    
+        const float aimHeight = 2.0f;  
         XMFLOAT3 aimPoint = { 0.0f, aimHeight, 0.0f };
 
         XMFLOAT3 toAim = {
@@ -1101,7 +1106,7 @@ void D3D12App::OnKeyDown(WPARAM wParam) {
         XMStoreFloat3(&dir, dirV);
 
         const float spawnForward = 1.0f;   
-        const float spawnUp = 0.3f;   
+        const float spawnUp = 0.3f; 
 
         XMFLOAT3 spawn = {
             camPos.x + dir.x * spawnForward,
@@ -1180,7 +1185,7 @@ bool D3D12App::LoadSceneObject(const std::string& objPath,
             mat.aoSrv = o;
             mat.normalSrv = n;
 
-            mat.textureIndex = a;  
+            mat.textureIndex = a;   
 
             char buf[256];
             sprintf_s(buf, "[Material] '%s': base=%d (A=%d R=%d M=%d AO=%d N=%d)\n",
@@ -1828,7 +1833,7 @@ QuadNode* D3D12App::BuildQuadTree(
         for (const auto& v : mesh.vertices) {
             XMFLOAT3 wp;
             wp.x = v.position.x + centerWorldX;
-            wp.y = v.position.y - 50.0f;  
+            wp.y = v.position.y - 50.0f; 
             wp.z = v.position.z + centerWorldZ;
             worldBounds.Expand(wp);
         }
@@ -2130,6 +2135,27 @@ void D3D12App::ToggleTAA() {
 bool D3D12App::IsTAAEnabled() const {
     return m_taa && m_taa->IsEnabled();
 }
+
+void D3D12App::ToggleSuperSampling() {
+    if (!m_taa) return;
+
+    bool enabling = !m_taa->IsSuperSamplingEnabled();
+
+    if (enabling && !m_taa->IsEnabled()) {
+        m_taa->SetEnabled(true);
+        OutputDebugStringA("[TAA] ON (auto, by H)\n");
+    }
+
+    m_taa->SetSuperSamplingEnabled(enabling);
+    OutputDebugStringA(enabling
+        ? "[TAA] Trail/SSAA ON\n"
+        : "[TAA] Trail/SSAA OFF\n");
+}
+
+bool D3D12App::IsSuperSamplingEnabled() const {
+    return m_taa && m_taa->IsSuperSamplingEnabled();
+}
+
 
 void D3D12App::ToggleTerrainAnim() {
     m_terrainAnimEnabled = !m_terrainAnimEnabled;

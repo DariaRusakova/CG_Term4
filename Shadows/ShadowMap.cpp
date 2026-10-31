@@ -154,7 +154,6 @@ void ShadowMapSystem::UpdateCascades(const XMFLOAT3& lightDir,
         float radius = sqrtf(cornerX * cornerX + cornerY * cornerY + halfDepth * halfDepth);
 
         radius = ceilf(radius / 32.0f) * 32.0f;
-
         XMMATRIX lightView = XMMatrixLookAtLH(center - L * 20000.0f, center, lightUp);
 
         float worldUnitsPerTexel = (radius * 2.0f) / (float)SHADOW_MAP_SIZE;

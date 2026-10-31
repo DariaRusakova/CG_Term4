@@ -29,13 +29,11 @@ struct TGAHeader {
 };
 #pragma pack(pop)
 
-// Вспомогательная функция для проверки существования файла
 static bool FileExists(const std::string& path) {
     std::ifstream file(path, std::ios::binary);
     return file.is_open();
 }
 
-// Загрузка TGA текстуры
 static Texture LoadTGATexture(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, const std::string& filename) {
     Texture texture;
 
@@ -112,7 +110,6 @@ static Texture LoadTGATexture(ID3D12Device* device, ID3D12GraphicsCommandList* c
         file.read(reinterpret_cast<char*>(imageData.data()), imageSize);
     }
 
-    // Конвертируем BGR(A) в RGBA
     std::vector<uint8_t> rgbaData(texture.width * texture.height * 4);
 
     for (int i = 0; i < texture.width * texture.height; i++) {
@@ -149,7 +146,6 @@ static Texture LoadTGATexture(ID3D12Device* device, ID3D12GraphicsCommandList* c
         }
     }
 
-    // Создаём D3D12 текстуру
     D3D12_RESOURCE_DESC texDesc = {};
     texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     texDesc.Width = texture.width;
@@ -219,14 +215,12 @@ static Texture LoadTGATexture(ID3D12Device* device, ID3D12GraphicsCommandList* c
     return texture;
 }
 
-// Основной метод загрузки текстуры
 Texture TextureLoader::LoadTexture(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, const std::string& filename) {
     if (!FileExists(filename)) {
         OutputDebugStringA(("Texture file not found: " + filename + "\n").c_str());
         return CreateDefaultTexture(device, commandList);
     }
 
-    // Определяем тип по расширению
     std::string ext = filename.substr(filename.find_last_of('.') + 1);
     for (auto& c : ext) c = tolower(c);
 
@@ -234,7 +228,6 @@ Texture TextureLoader::LoadTexture(ID3D12Device* device, ID3D12GraphicsCommandLi
         return LoadTGATexture(device, commandList, filename);
     }
 
-    // Используем stb_image для PNG, JPG, BMP
     int width, height, channels;
     unsigned char* imageData = stbi_load(filename.c_str(), &width, &height, &channels, 4);
 
@@ -320,7 +313,6 @@ Texture TextureLoader::LoadTexture(ID3D12Device* device, ID3D12GraphicsCommandLi
     return texture;
 }
 
-// Создание текстуры-заглушки
 Texture TextureLoader::CreateDefaultTexture(ID3D12Device* device, ID3D12GraphicsCommandList* commandList) {
     Texture texture;
     texture.width = 1;

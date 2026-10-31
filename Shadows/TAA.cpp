@@ -32,7 +32,6 @@ namespace {
     }
 
 } 
-
 void TAASystem::Initialize(ID3D12Device* device, UINT width, UINT height) {
     if (!device) throw std::runtime_error("TAA: null device");
     if (width == 0 || height == 0) throw std::runtime_error("TAA: zero size");
@@ -53,8 +52,15 @@ void TAASystem::Initialize(ID3D12Device* device, UINT width, UINT height) {
     UploadCB();
 
     m_jitterIndex = 0;
-    m_currentHistory = 0;
+    m_historyWriteIndex = 0;
     m_historyValid = false;
+    m_accumSampleCount = 0;
+    m_superSamplingEnabled = false;
+
+    m_cbData.superSampling = 0;
+    m_cbData.accumReadCount = 0;
+    m_cbData.accumSkipIndex = 0;
+    m_cbData.lastReadIndex = 0;
 
     char buf[256];
     sprintf_s(buf, "[TAA] Initialized (Step5). History: %ux%u RGBA16F\n",
@@ -68,7 +74,7 @@ void TAASystem::Release() {
         m_cbDataBegin = nullptr;
     }
 
-    for (int i = 0; i < 2; ++i) m_historyColor[i].Reset();
+    for (int i = 0; i < kHistoryCount; ++i) m_historyColor[i].Reset();
     m_cbResource.Reset();
     m_historyRtvHeap.Reset();
     m_resolvePSO.Reset();
@@ -76,7 +82,11 @@ void TAASystem::Release() {
 
     m_historyValid = false;
     m_jitterIndex = 0;
-    m_currentHistory = 0;
+
+    m_historyWriteIndex = 0;
+    m_accumSampleCount = 0;
+    m_superSamplingEnabled = false;
+
     OutputDebugStringA("[TAA] Released\n");
 }
 
@@ -103,9 +113,28 @@ XMFLOAT2 TAASystem::GetJitterOffset(UINT /*frameIndex*/) {
     return j;
 }
 
+void TAASystem::SetEnabled(bool e) {
+    if (m_enabled == e) return;
+    m_enabled = e;
+    m_accumSampleCount = 0;
+    m_historyValid = false;
+}
+
+void TAASystem::SetSuperSamplingEnabled(bool e) {
+    if (m_superSamplingEnabled == e) return;
+    m_superSamplingEnabled = e;
+    m_accumSampleCount = 0;
+}
+
+void TAASystem::InvalidateHistory() {
+    m_historyValid = false;
+    m_accumSampleCount = 0;
+    m_historyWriteIndex = 0;
+}
+
 
 void TAASystem::CreateHistoryTextures(ID3D12Device* device, UINT width, UINT height) {
-    for (int i = 0; i < 2; ++i) m_historyColor[i].Reset();
+    for (int i = 0; i < kHistoryCount; ++i) m_historyColor[i].Reset();
 
     D3D12_HEAP_PROPERTIES heapProps = {};
     heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -125,7 +154,7 @@ void TAASystem::CreateHistoryTextures(ID3D12Device* device, UINT width, UINT hei
     clearValue.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     clearValue.Color[3] = 1.0f;
 
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kHistoryCount; ++i) {
         ThrowIfFailed(device->CreateCommittedResource(
             &heapProps, D3D12_HEAP_FLAG_NONE, &desc,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clearValue,
@@ -135,7 +164,7 @@ void TAASystem::CreateHistoryTextures(ID3D12Device* device, UINT width, UINT hei
 
 void TAASystem::CreateHistoryRTVs(ID3D12Device* device) {
     D3D12_DESCRIPTOR_HEAP_DESC rtvDesc = {};
-    rtvDesc.NumDescriptors = 2;
+    rtvDesc.NumDescriptors = kHistoryCount;
     rtvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     rtvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
     ThrowIfFailed(device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&m_historyRtvHeap)),
@@ -146,13 +175,15 @@ void TAASystem::CreateHistoryRTVs(ID3D12Device* device) {
     D3D12_CPU_DESCRIPTOR_HANDLE h =
         m_historyRtvHeap->GetCPUDescriptorHandleForHeapStart();
 
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kHistoryCount; ++i) {
         m_historyRTV[i] = h;
         device->CreateRenderTargetView(m_historyColor[i].Get(), nullptr, h);
         h.ptr += rtvSize;
     }
 
-    OutputDebugStringA("[TAA] History RTVs created\n");
+    char buf[128];
+    sprintf_s(buf, "[TAA] History RTVs created: %d slots\n", kHistoryCount);
+    OutputDebugStringA(buf);
 }
 
 
@@ -199,7 +230,6 @@ void TAASystem::CreateResolvePipeline(ID3D12Device* device) {
             float2 uv  : TEXCOORD;
         };
         VSOut main(uint vid : SV_VertexID) {
-            // Full-screen triangle: (-1,-1), (3,-1), (-1,3)
             float2 c = float2(
                 (vid == 2) ? 3.0 : -1.0,
                 (vid == 1) ? 3.0 : -1.0
@@ -212,70 +242,137 @@ void TAASystem::CreateResolvePipeline(ID3D12Device* device) {
     )";
 
     static const char* psCode = R"(
-        Texture2D<float4> CurrentColor : register(t0);
-        Texture2D<float4> HistoryColor : register(t1);
-        Texture2D<float2> VelocityTex  : register(t2);
-        SamplerState LinearClamp : register(s0);
+    Texture2D<float4> CurrentColor       : register(t0);
+    Texture2D<float4> HistorySlots[10]   : register(t1);   
+    Texture2D<float2> VelocityTex        : register(t11);  
+    SamplerState LinearClamp : register(s0);
 
-        cbuffer TAACB : register(b0) {
-            float4x4 invViewProj;
-            float4x4 prevViewProj;
-            float4   cameraPos;
-            float4   prevCameraPos;
-            float2   resolution;
-            float2   invResolution;
-            float    blendFactor;
-            int      historyValid;
-            float2   _pad;
-        };
+    cbuffer TAACB : register(b0) {
+        float4x4 invViewProj;
+        float4x4 prevViewProj;
+        float4   cameraPos;
+        float4   prevCameraPos;
+        float2   resolution;
+        float2   invResolution;
+        float    blendFactor;
+        int      historyValid;
+        int      superSampling;
+        int      accumReadCount;
+        int      accumSkipIndex;
+        int      lastReadIndex;
+        float3   _pad;
+    };
 
-        float4 ClipToAABB(float4 history, float2 uv) {
-            float3 minC = float3( 1e9,  1e9,  1e9);
-            float3 maxC = float3(-1e9, -1e9, -1e9);
+    float4 ClipToAABB(float4 history, float2 uv) {
+        float3 minC = float3( 1e9,  1e9,  1e9);
+        float3 maxC = float3(-1e9, -1e9, -1e9);
 
+        [unroll]
+        for (int y = -1; y <= 1; ++y) {
             [unroll]
-            for (int y = -1; y <= 1; ++y) {
-                [unroll]
-                for (int x = -1; x <= 1; ++x) {
-                    float2 o = float2(x, y) * invResolution;
-                    float3 c = CurrentColor.SampleLevel(LinearClamp, uv + o, 0).rgb;
-                    minC = min(minC, c);
-                    maxC = max(maxC, c);
-                }
+            for (int x = -1; x <= 1; ++x) {
+                float2 o = float2(x, y) * invResolution;
+                float3 c = CurrentColor.SampleLevel(LinearClamp, uv + o, 0).rgb;
+                minC = min(minC, c);
+                maxC = max(maxC, c);
             }
-
-            float3 center = 0.5 * (minC + maxC);
-            float3 extent = 0.5 * (maxC - minC) + 1e-5;
-            float3 dir = history.rgb - center;
-            float3 scale = abs(dir) / extent;
-            float maxScale = max(scale.x, max(scale.y, scale.z));
-            if (maxScale > 1.0) {
-                history.rgb = center + dir / maxScale;
-            }
-            return history;
         }
 
-        float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD) : SV_TARGET {
-            float4 current = CurrentColor.SampleLevel(LinearClamp, uv, 0);
-
-            if (historyValid == 0) {
-                return current;
-            }
-
-            float2 velocity = VelocityTex.SampleLevel(LinearClamp, uv, 0).rg;
-            float2 prevUV = uv - velocity;
-
-            if (any(prevUV < 0.0) || any(prevUV > 1.0)) {
-                return current;
-            }
-
-            float4 history = HistoryColor.SampleLevel(LinearClamp, prevUV, 0);
-            history = ClipToAABB(history, uv);
-
-            float blend = saturate(blendFactor);
-            return lerp(current, history, blend);
+        float3 center = 0.5 * (minC + maxC);
+        float3 extent = 0.5 * (maxC - minC) + 1e-5;
+        float3 dir = history.rgb - center;
+        float3 scale = abs(dir) / extent;
+        float maxScale = max(scale.x, max(scale.y, scale.z));
+        if (maxScale > 1.0) {
+            history.rgb = center + dir / maxScale;
         }
-    )";
+        return history;
+    }
+
+    float3 TrailAccumulate(int3 texPos, inout int collected) {
+        float3 acc = 0;
+
+        if (0 != accumSkipIndex && collected < accumReadCount) {
+            acc += HistorySlots[0].Load(texPos).rgb; collected++;
+        }
+        if (1 != accumSkipIndex && collected < accumReadCount) {
+            acc += HistorySlots[1].Load(texPos).rgb; collected++;
+        }
+        if (2 != accumSkipIndex && collected < accumReadCount) {
+            acc += HistorySlots[2].Load(texPos).rgb; collected++;
+        }
+        if (3 != accumSkipIndex && collected < accumReadCount) {
+            acc += HistorySlots[3].Load(texPos).rgb; collected++;
+        }
+        if (4 != accumSkipIndex && collected < accumReadCount) {
+            acc += HistorySlots[4].Load(texPos).rgb; collected++;
+        }
+        if (5 != accumSkipIndex && collected < accumReadCount) {
+            acc += HistorySlots[5].Load(texPos).rgb; collected++;
+        }
+        if (6 != accumSkipIndex && collected < accumReadCount) {
+            acc += HistorySlots[6].Load(texPos).rgb; collected++;
+        }
+        if (7 != accumSkipIndex && collected < accumReadCount) {
+            acc += HistorySlots[7].Load(texPos).rgb; collected++;
+        }
+        if (8 != accumSkipIndex && collected < accumReadCount) {
+            acc += HistorySlots[8].Load(texPos).rgb; collected++;
+        }
+        if (9 != accumSkipIndex && collected < accumReadCount) {
+            acc += HistorySlots[9].Load(texPos).rgb; collected++;
+        }
+
+        return acc;
+    }
+
+    float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD) : SV_TARGET {
+        float4 current = CurrentColor.SampleLevel(LinearClamp, uv, 0);
+
+        if (historyValid == 0) {
+            return current;
+        }
+
+        if (superSampling != 0) {
+            if (accumReadCount <= 0) return current;
+
+            int3 texPos = int3((int)pos.x, (int)pos.y, 0);
+            int collected = 0;
+            float3 acc = TrailAccumulate(texPos, collected);
+
+            if (collected == 0) return current;
+
+            float3 historyAvg = acc / (float)collected;
+            float blend = saturate(blendFactor);  
+            return lerp(current, float4(historyAvg, current.a), blend);
+        }
+
+        float2 velocity = VelocityTex.SampleLevel(LinearClamp, uv, 0).rg;
+        float2 prevUV = uv - velocity;
+
+        if (any(prevUV < 0.0) || any(prevUV > 1.0)) {
+            return current;
+        }
+
+        float4 history;
+        switch (lastReadIndex) {
+            case 0: history = HistorySlots[0].SampleLevel(LinearClamp, prevUV, 0); break;
+            case 1: history = HistorySlots[1].SampleLevel(LinearClamp, prevUV, 0); break;
+            case 2: history = HistorySlots[2].SampleLevel(LinearClamp, prevUV, 0); break;
+            case 3: history = HistorySlots[3].SampleLevel(LinearClamp, prevUV, 0); break;
+            case 4: history = HistorySlots[4].SampleLevel(LinearClamp, prevUV, 0); break;
+            case 5: history = HistorySlots[5].SampleLevel(LinearClamp, prevUV, 0); break;
+            case 6: history = HistorySlots[6].SampleLevel(LinearClamp, prevUV, 0); break;
+            case 7: history = HistorySlots[7].SampleLevel(LinearClamp, prevUV, 0); break;
+            case 8: history = HistorySlots[8].SampleLevel(LinearClamp, prevUV, 0); break;
+            default: history = HistorySlots[9].SampleLevel(LinearClamp, prevUV, 0); break;
+        }
+        history = ClipToAABB(history, uv);
+
+        float blend = saturate(blendFactor);  
+        return lerp(current, history, blend);
+    }
+)";
 
     ComPtr<ID3DBlob> vs, ps, err;
     HRESULT hr = D3DCompile(vsCode, strlen(vsCode), "TAA_ResolveVS",
@@ -301,7 +398,7 @@ void TAASystem::CreateResolvePipeline(ID3D12Device* device) {
 
     D3D12_DESCRIPTOR_RANGE rangeHistory = {};
     rangeHistory.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    rangeHistory.NumDescriptors = 1;
+    rangeHistory.NumDescriptors = kHistoryCount;
     rangeHistory.BaseShaderRegister = 1;
     rangeHistory.RegisterSpace = 0;
     rangeHistory.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
@@ -309,7 +406,7 @@ void TAASystem::CreateResolvePipeline(ID3D12Device* device) {
     D3D12_DESCRIPTOR_RANGE rangeVelocity = {};      
     rangeVelocity.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     rangeVelocity.NumDescriptors = 1;
-    rangeVelocity.BaseShaderRegister = 2;       
+    rangeVelocity.BaseShaderRegister = 11;       
     rangeVelocity.RegisterSpace = 0;
     rangeVelocity.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
@@ -329,7 +426,7 @@ void TAASystem::CreateResolvePipeline(ID3D12Device* device) {
     params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[2].Descriptor.ShaderRegister = 0;
 
-    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;  // НОВОЕ
+    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;  
     params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[3].DescriptorTable.NumDescriptorRanges = 1;
     params[3].DescriptorTable.pDescriptorRanges = &rangeVelocity;
@@ -402,9 +499,44 @@ void TAASystem::Resolve(ID3D12GraphicsCommandList* cmdList,
     if (!m_resolvePSO || !m_resolveRootSig) return;
     if (!srvHeap) return;
 
-    UINT srcIdx = m_currentHistory;
-    UINT dstIdx = 1 - m_currentHistory;
+    UINT dstIdx = m_historyWriteIndex;
 
+    bool trailMode = m_superSamplingEnabled && m_historyValid;
+
+
+    static int s_lastAccum = -1;
+    static bool s_lastTrail = false;
+    if (s_lastAccum != (int)m_accumSampleCount || s_lastTrail != trailMode) {
+        s_lastAccum = (int)m_accumSampleCount;
+        s_lastTrail = trailMode;
+        char buf[160];
+        sprintf_s(buf, "[TAA] accum=%d trail=%d readCount=%d skip=%u valid=%d blend=%.2f\n",
+            m_accumSampleCount, trailMode ? 1 : 0,
+            m_cbData.accumReadCount, dstIdx,
+            m_historyValid ? 1 : 0, m_cbData.blendFactor);
+        OutputDebugStringA(buf);
+    }
+
+
+    if (trailMode) {
+        int n = (m_accumSampleCount < (kMaxAccumSamples - 1))
+            ? m_accumSampleCount
+            : (kMaxAccumSamples - 1);
+        if (n < 0) n = 0;
+
+        m_cbData.superSampling = 1;
+        m_cbData.accumReadCount = n;
+        m_cbData.accumSkipIndex = (int)dstIdx;
+        m_cbData.blendFactor = 0.5f;
+    }
+    else {
+        m_cbData.superSampling = 0;
+        m_cbData.accumReadCount = 0;
+        m_cbData.accumSkipIndex = 0;
+        m_cbData.blendFactor = 0.9f;
+    }
+
+    m_cbData.lastReadIndex = (int)((dstIdx + kHistoryCount - 1) % kHistoryCount);
     m_cbData.historyValid = m_historyValid ? 1 : 0;
     UploadCB();
 
@@ -437,7 +569,7 @@ void TAASystem::Resolve(ID3D12GraphicsCommandList* cmdList,
 
     cmdList->SetGraphicsRootDescriptorTable(0, currentColorSRV);
 
-    cmdList->SetGraphicsRootDescriptorTable(1, m_historySRVGPU[srcIdx]);
+    cmdList->SetGraphicsRootDescriptorTable(1, m_historySRVGPU[0]);
 
     cmdList->SetGraphicsRootDescriptorTable(3, velocitySRV);
 
@@ -454,5 +586,13 @@ void TAASystem::Resolve(ID3D12GraphicsCommandList* cmdList,
         cmdList->ResourceBarrier(1, &b);
     }
 
-    m_currentHistory = dstIdx;
+    m_historyWriteIndex = (dstIdx + 1) % kHistoryCount;
+    if (trailMode) {
+        m_accumSampleCount = (m_accumSampleCount < kMaxAccumSamples)
+            ? (m_accumSampleCount + 1)
+            : kMaxAccumSamples;
+    }
+    else {
+        m_accumSampleCount = 0;
+    }
 }
