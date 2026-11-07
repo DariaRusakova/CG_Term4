@@ -10,6 +10,7 @@
 #include "../Model/Material.h"
 #include "Shaders/DeferredLightPass.h"
 #include "Projectile.h"
+#include "../Atmosphere/Atmosphere.h"
 
 class RenderingSystem {
 public:
@@ -103,6 +104,10 @@ public:
     void EnsureVelocitySRV(ID3D12Device* device, ID3D12Resource* velocityResource);
     D3D12_GPU_DESCRIPTOR_HANDLE GetVelocitySRVGPU() const { return m_velocitySRVGPU; }
 
+    void SetAtmosphereParams(const AtmosphereParams& p,
+        const DirectX::XMMATRIX& viewProjNoJitter,
+        const DirectX::XMFLOAT3& cameraPos);
+
 private:
     void CreateLightBuffers(ID3D12Device* device);
     void CreateFullscreenQuad(ID3D12Device* device);
@@ -195,4 +200,11 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D12Resource> m_velocitySRVResource;
     D3D12_GPU_DESCRIPTOR_HANDLE m_velocitySRVGPU = {};
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_atmosphereCB;
+    void* m_atmosphereCBData = nullptr;         
+    UINT  m_atmosphereFrameCounter = 0;
+    AtmosphereParams m_atmosphereParams;
+    void CreateAtmosphereBuffer(ID3D12Device* device);
+
 };

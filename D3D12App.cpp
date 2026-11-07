@@ -507,6 +507,18 @@ bool D3D12App::Initialize(HWND hwnd) {
         m_viewport = { 0.0f, 0.0f, (float)kWidth, (float)kHeight, 0.0f, 1.0f };
         m_scissorRect = { 0, 0, (LONG)kWidth, (LONG)kHeight };
 
+        m_atmosphereParams.sunDirection = m_sunDirection;
+        m_atmosphereParams.skyEnabled = true;
+        m_atmosphereParams.fogEnabled = true;
+        ApplyAtmospherePreset(false);
+
+        {
+            XMVECTOR d = XMVector3Normalize(XMLoadFloat3(&m_sunDirection));
+            float y = XMVectorGetY(d);
+            m_sunPitch = asinf(-y);
+            m_sunYaw = atan2f(XMVectorGetX(d), XMVectorGetZ(d));
+        }
+
         OutputDebugStringA("\n=== Scene Init Complete ===\n");
         return true;
     }
@@ -690,6 +702,37 @@ void D3D12App::RenderFrame() {
     try {
         m_frameIndex = m_swapChain->GetCurrentBackBufferIndex();
         XMFLOAT3 cameraPos = m_camera.GetPosition();
+
+        if (m_keyN && !m_prevKeyN) {
+            m_atmosphereParams.skyEnabled = !m_atmosphereParams.skyEnabled;
+            OutputDebugStringA(m_atmosphereParams.skyEnabled
+                ? "[Atmosphere] sky ON\n" : "[Atmosphere] sky OFF\n");
+        }
+        if (m_keyM && !m_prevKeyM) {
+            m_atmosphereParams.fogEnabled = !m_atmosphereParams.fogEnabled;
+            OutputDebugStringA(m_atmosphereParams.fogEnabled
+                ? "[Atmosphere] fog ON\n" : "[Atmosphere] fog OFF\n");
+        }
+        if (m_keyB && !m_prevKeyB) {
+            static bool s_dirty = false;
+            s_dirty = !s_dirty;
+            ApplyAtmospherePreset(s_dirty);
+        }
+        m_prevKeyN = m_keyN;
+        m_prevKeyM = m_keyM;
+        m_prevKeyB = m_keyB;
+
+        // === Поворот солнца (Z/X — yaw, C/V — pitch) ===
+        {
+            float dt = 0.016f;  // будет перезаписан ниже, но для плавности OK
+            if (m_keyZ) m_sunYaw += 0.8f * dt;
+            if (m_keyX) m_sunYaw -= 0.8f * dt;
+            if (m_keyC) m_sunPitch += 0.8f * dt;
+            if (m_keyV) m_sunPitch -= 0.8f * dt;
+            m_sunPitch = std::max(-1.4f, std::min(1.4f, m_sunPitch));
+            UpdateSunFromYawPitch();
+        }
+
         WaitForPreviousFrame();
 
         ThrowIfFailed(m_commandAllocators[m_frameIndex]->Reset());
@@ -892,13 +935,20 @@ void D3D12App::RenderFrame() {
 
 
         if (m_hwnd) {
-            char title[256];
+            char title[512];
             static float s_smoothedDt = 0.016f;
             s_smoothedDt = s_smoothedDt * 0.95f + deltaTime * 0.05f;
             float fps = 1.0f / std::max(0.0001f, s_smoothedDt);
-            sprintf_s(title,
+
+            const char* presetStr = (m_atmosphereParams.mieScale > 5.0f)
+                ? "DIRTY" : "CLEAN";
+            const char* skyStr = m_atmosphereParams.skyEnabled ? "ON" : "OFF";
+            const char* fogStr = m_atmosphereParams.fogEnabled ? "ON" : "OFF";
+
+            sprintf_s(title, sizeof(title),
                 "Terrain LOD - visible: %u   culled: %u   "
-                "TAA: %s   Trail: %s (%d/%d)   Anim: %s   T: %.1f   FPS: %.1f",
+                "TAA: %s   Trail: %s (%d/%d)   Anim: %s   T: %.1f   FPS: %.1f   "
+                "| Atmos: preset=%s sky=%s fog=%s",
                 terrainVisible,
                 culledCount,
                 IsTAAEnabled() ? "ON" : "OFF",
@@ -907,8 +957,18 @@ void D3D12App::RenderFrame() {
                 TAASystem::kMaxAccumSamples,
                 IsTerrainAnimEnabled() ? "ON" : "OFF",
                 m_totalTime,
-                fps);
+                fps,
+                presetStr, skyStr, fogStr);
             SetWindowTextA(m_hwnd, title);
+        }
+
+        {
+            XMMATRIX viewNJ = m_camera.GetViewMatrix();
+            XMMATRIX projNJ = m_camera.GetProjectionMatrixNoJitter();
+            m_renderingSystem->SetAtmosphereParams(
+                m_atmosphereParams,
+                viewNJ * projNJ,
+                cameraPos);
         }
 
         m_renderingSystem->Render(
@@ -1054,6 +1114,13 @@ void D3D12App::OnKeyDown(WPARAM wParam) {
     case 'Q': m_keyQ = true; break;
     case 'E': m_keyE = true; break;
     case 'R': m_keyR = true; break;
+    case 'Z': m_keyZ = true; break;
+    case 'X': m_keyX = true; break;
+    case 'C': m_keyC = true; break;
+    case 'V': m_keyV = true; break;
+    case 'N': m_keyN = true; break;
+    case 'M': m_keyM = true; break;
+    case 'B': m_keyB = true; break;
 
     case VK_UP:
         m_camera.Rotate(0, -10);
@@ -1135,6 +1202,13 @@ void D3D12App::OnKeyUp(WPARAM wParam) {
     case 'Q': m_keyQ = false; break;
     case 'E': m_keyE = false; break;
     case 'R': m_keyR = false; break;
+    case 'Z': m_keyZ = false; break;
+    case 'X': m_keyX = false; break;
+    case 'C': m_keyC = false; break;
+    case 'V': m_keyV = false; break;
+    case 'N': m_keyN = false; break;
+    case 'M': m_keyM = false; break;
+    case 'B': m_keyB = false; break;
     }
 }
 
@@ -2162,4 +2236,35 @@ void D3D12App::ToggleTerrainAnim() {
     OutputDebugStringA(m_terrainAnimEnabled
         ? "[Terrain] Anim ON\n"
         : "[Terrain] Anim OFF\n");
+}
+
+void D3D12App::UpdateSunFromYawPitch() {
+    float cp = cosf(m_sunPitch);
+    float sp = sinf(m_sunPitch);
+    float cy = cosf(m_sunYaw);
+    float sy = sinf(m_sunYaw);
+
+    m_sunDirection.x = sy * cp;
+    m_sunDirection.y = -sp;
+    m_sunDirection.z = cy * cp;
+
+    XMVECTOR v = XMVector3Normalize(XMLoadFloat3(&m_sunDirection));
+    XMStoreFloat3(&m_sunDirection, v);
+
+    m_atmosphereParams.sunDirection = m_sunDirection;
+}
+
+void D3D12App::ApplyAtmospherePreset(bool dirty) {
+    if (dirty) {
+        m_atmosphereParams.rayleighScale = 1.0f;
+        m_atmosphereParams.mieScale = 12.0f;
+        m_atmosphereParams.mieG = 0.90f;
+        OutputDebugStringA("[Atmosphere] preset: DIRTY\n");
+    }
+    else {
+        m_atmosphereParams.rayleighScale = 1.0f;
+        m_atmosphereParams.mieScale = 0.5f;
+        m_atmosphereParams.mieG = 0.76f;
+        OutputDebugStringA("[Atmosphere] preset: CLEAN\n");
+    }
 }

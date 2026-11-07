@@ -18,21 +18,20 @@
 #include "Terrain/QuadNode.h"
 #include "Shadows/ShadowMap.h"
 #include "Shadows/TAA.h"
+#include "Atmosphere/Atmosphere.h"
 
 struct alignas(256) SceneConstantBuffer {
-    DirectX::XMFLOAT4X4 worldViewProj;      // 64  (world * view * proj, с jitter текущего кадра)
-    DirectX::XMFLOAT4X4 world;              // 64
-    DirectX::XMFLOAT4X4 prevWorldViewProj;  // 64  (world * prevView * prevProj, с jitter кадра N-1)
-    DirectX::XMFLOAT2 textureScale;         // 8
-    DirectX::XMFLOAT2 textureOffset;        // 8
-    DirectX::XMFLOAT4 materialFactor;       // 16  (.w = useMaterialTextures)
-    DirectX::XMFLOAT4 terrainAnim;          // 16  (x=modifier, y=offset, z=time, w=enabled)
-    DirectX::XMFLOAT2 invResolution;        // 8   (1/width, 1/height)
-    float padding[2];                       // 8
+    DirectX::XMFLOAT4X4 worldViewProj;      
+    DirectX::XMFLOAT4X4 world;              
+    DirectX::XMFLOAT4X4 prevWorldViewProj; 
+    DirectX::XMFLOAT2 textureScale;        
+    DirectX::XMFLOAT2 textureOffset;        
+    DirectX::XMFLOAT4 materialFactor;       
+    DirectX::XMFLOAT4 terrainAnim;          
+    DirectX::XMFLOAT2 invResolution;        
+    float padding[2];                      
 };
 static_assert(sizeof(SceneConstantBuffer) == 256, "CB size mismatch");
-
-// Один объект сцены: свои буферы, свои материалы, своя world-матрица
 struct SceneObject {
     std::vector<Vertex>   vertices;
     std::vector<uint32_t> indices;
@@ -111,6 +110,25 @@ private:
     bool m_keyE = false;
     bool m_keyR = false;     
     bool m_prevKeyR = false;
+
+    bool m_keyZ = false;
+    bool m_keyX = false;
+    bool m_keyC = false;
+    bool m_keyV = false;
+
+    bool m_keyN = false;
+    bool m_keyM = false;
+    bool m_keyB = false;
+    bool m_prevKeyN = false;
+    bool m_prevKeyM = false;
+    bool m_prevKeyB = false;
+
+    AtmosphereParams m_atmosphereParams;
+    float m_sunYaw = 0.5f;
+    float m_sunPitch = 0.4f;
+
+    void ApplyAtmospherePreset(bool dirty);
+    void UpdateSunFromYawPitch();
 
     void EnableDebugLayer();
     void CreateDevice();

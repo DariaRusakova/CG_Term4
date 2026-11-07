@@ -4,8 +4,10 @@
 #include <directxmath.h>
 #include <d3dcompiler.h>
 #include <cstring>
+#include <string>
 #include "libs/DDSTextureLoader12.h"
 #include "libs/d3dx12.h"
+#include "../Atmosphere/AtmosphereShaders.h"
 
 using namespace DirectX;
 using Microsoft::WRL::ComPtr;
@@ -53,6 +55,9 @@ void RenderingSystem::Initialize(ID3D12Device* device, UINT width, UINT height) 
         rtvSize, srvSize);
 
     CreateLightBuffers(device);
+    
+    CreateAtmosphereBuffer(device);
+
     CreateFullscreenQuad(device);
     CreateLightingPassPipeline(device);
     CreateLightingColorTarget(device, width, height);
@@ -292,6 +297,76 @@ void RenderingSystem::CreateLightBuffers(ID3D12Device* device) {
     }
 }
 
+void RenderingSystem::CreateAtmosphereBuffer(ID3D12Device* device) {
+    D3D12_HEAP_PROPERTIES heapProps = {};
+    heapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
+
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = 2 * sizeof(AtmosphereCB);
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_UNKNOWN;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    HRESULT hr = device->CreateCommittedResource(
+        &heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+        IID_PPV_ARGS(&m_atmosphereCB));
+    if (FAILED(hr)) throw std::runtime_error("CreateAtmosphereBuffer failed");
+
+    D3D12_RANGE rr = { 0, 0 };
+    hr = m_atmosphereCB->Map(0, &rr, &m_atmosphereCBData);
+    if (FAILED(hr)) throw std::runtime_error("MapAtmosphereCB failed");
+
+    m_atmosphereFrameCounter = 0;
+    OutputDebugStringA("[RS] Atmosphere CB created (512 bytes, 2 slots)\n");
+}
+
+void RenderingSystem::SetAtmosphereParams(const AtmosphereParams& p,
+    const XMMATRIX& viewProjNoJitter,
+    const XMFLOAT3& cameraPos)
+{
+    m_atmosphereParams = p;
+
+    for (auto& l : m_staticLights) {
+        if (l.type == LightType::Directional) {
+            l.direction = p.sunDirection;
+            break;
+        }
+    }
+
+    AtmosphereCB cb = {};
+    XMStoreFloat4x4(&cb.invViewProj, XMMatrixInverse(nullptr, viewProjNoJitter));
+    XMStoreFloat4x4(&cb.viewProj, viewProjNoJitter);
+
+    XMFLOAT3 sunOn = { -p.sunDirection.x, -p.sunDirection.y, -p.sunDirection.z };
+    XMVECTOR sunV = XMVector3Normalize(XMLoadFloat3(&sunOn));
+    cb.sunDir = XMFLOAT4(XMVectorGetX(sunV), XMVectorGetY(sunV), XMVectorGetZ(sunV),
+        p.sunIntensity);
+
+    cb.sunColor = XMFLOAT4(p.sunColor.x, p.sunColor.y, p.sunColor.z, p.rayleighScale);
+    cb.betaRayleigh = XMFLOAT4(AtmosphereDefaults::kBetaRayleigh.x,
+        AtmosphereDefaults::kBetaRayleigh.y,
+        AtmosphereDefaults::kBetaRayleigh.z,
+        p.mieScale);
+    cb.betaMie = XMFLOAT4(AtmosphereDefaults::kBetaMie.x,
+        AtmosphereDefaults::kBetaMie.y,
+        AtmosphereDefaults::kBetaMie.z,
+        p.mieG);
+    cb.misc = XMFLOAT4(p.atmosphereHeight, p.planetRadius,
+        p.skyEnabled ? 1.0f : 0.0f,
+        p.fogEnabled ? 1.0f : 0.0f);
+    cb.cameraPos = XMFLOAT4(cameraPos.x, cameraPos.y, cameraPos.z, 0.0f);
+    cb.resolution = XMFLOAT4((float)m_width, (float)m_height, 0.0f, 0.0f);
+
+    UINT slot = m_atmosphereFrameCounter;
+    uint8_t* dst = reinterpret_cast<uint8_t*>(m_atmosphereCBData) + slot * sizeof(AtmosphereCB);
+    memcpy(dst, &cb, sizeof(AtmosphereCB));
+}
+
 void RenderingSystem::CreateFullscreenQuad(ID3D12Device* device) {
     struct FullscreenVertex {
         XMFLOAT3 position;
@@ -357,7 +432,7 @@ void RenderingSystem::CreateLightingPassPipeline(ID3D12Device* device) {
         }
     )";
 
-    static const char* psCode = R"(
+    static const char* psCode_pre = R"(
 Texture2D<float4> AlbedoTex       : register(t0);
 Texture2D<float4> WorldPosTex     : register(t1);
 Texture2D<float4> NormalTex       : register(t2);
@@ -388,7 +463,9 @@ cbuffer LightCB : register(b0) {
     float4 cascadeSplits;
     float4 lightDirection;
 };
+)";
 
+    static const char* psCode_post = R"(
 static const float PI = 3.14159265359;
 
 float D_GGX(float NdotH, float roughness) {
@@ -583,16 +660,51 @@ for (uint i = 0; i < lightCount; i++) {
     float3 color = ambient + Lo;
 
     if (dot(worldPos.xyz, worldPos.xyz) < 0.0001) {
-        float2 uv = position.xy / float2(1024.0, 768.0);  
-        float3 skyTop    = float3(0.15, 0.20, 0.30);
-        float3 skyBottom = float3(0.03, 0.03, 0.05);
-        float3 bg = lerp(skyBottom, skyTop, 1.0 - uv.y);
-        color = bg;
+        if (atm_misc.z > 0.5) {
+            float2 ndc = position.xy / atm_resolution.xy * 2.0 - 1.0;
+            ndc.y = -ndc.y;
+            float4 worldFar = mul(float4(ndc, 1.0, 1.0), atm_invViewProj);
+            float3 worldFarPos = worldFar.xyz / worldFar.w;
+            float3 camPos = atm_cameraPos.xyz;
+            float3 viewDir = normalize(worldFarPos - camPos);
+            float3 sunDirWorld = normalize(atm_sunDir.xyz);
+            float3 betaR = atm_betaR.xyz * atm_sunColor.w;
+            float3 betaM = atm_betaM.xyz * atm_betaR.w;
+            float  gAtm  = atm_betaM.w;
+            float3 transmittance;
+            color = AtmosphereColor(viewDir, camPos, 1e6, sunDirWorld,
+                                    betaR, betaM, gAtm, transmittance);
+        } else {
+            float2 uv = position.xy / atm_resolution.xy;
+            float3 skyTop    = float3(0.15, 0.20, 0.30);
+            float3 skyBottom = float3(0.03, 0.03, 0.05);
+            color = lerp(skyBottom, skyTop, 1.0 - uv.y);
+        }
+    }
+    else if (atm_misc.z > 0.5 && atm_misc.w > 0.5) {
+        float3 camPos = atm_cameraPos.xyz;
+        float3 sunDirWorld = normalize(atm_sunDir.xyz);
+        float3 betaR = atm_betaR.xyz * atm_sunColor.w;
+        float3 betaM = atm_betaM.xyz * atm_betaR.w;
+        float  gAtm  = atm_betaM.w;
+
+        float3 viewDir = normalize(worldPos.xyz - camPos);
+        float dist = length(worldPos.xyz - camPos);
+        float3 transmittance;
+        float3 atmColor = AtmosphereColor(viewDir, camPos, dist, sunDirWorld,
+                                          betaR, betaM, gAtm, transmittance);
+        color = color * transmittance + atmColor;
     }
 
     return float4(color, 1.0);
 }
 )";
+
+    std::string psCodeFull;
+    psCodeFull.reserve(strlen(psCode_pre) + strlen(AtmosphereShaders::HLSL) + strlen(psCode_post) + 64);
+    psCodeFull += psCode_pre;
+    psCodeFull += AtmosphereShaders::HLSL;
+    psCodeFull += psCode_post;
 
     ComPtr<ID3DBlob> vsBlob, psBlob, errorBlob;
 
@@ -603,7 +715,7 @@ for (uint i = 0; i < lightCount; i++) {
         throw std::runtime_error("Failed to compile lighting VS");
     }
 
-    hr = D3DCompile(psCode, strlen(psCode),
+    hr = D3DCompile(psCodeFull.c_str(), psCodeFull.size(),
         nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &psBlob, &errorBlob);
 
     if (FAILED(hr)) {
@@ -625,7 +737,7 @@ for (uint i = 0; i < lightCount; i++) {
     iblRange.RegisterSpace = 0;
     iblRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
-    D3D12_ROOT_PARAMETER rootParams[3] = {};
+    D3D12_ROOT_PARAMETER rootParams[4] = {};
 
     rootParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     rootParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -641,6 +753,11 @@ for (uint i = 0; i < lightCount; i++) {
     rootParams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     rootParams[2].DescriptorTable.NumDescriptorRanges = 1;
     rootParams[2].DescriptorTable.pDescriptorRanges = &iblRange;
+
+    rootParams[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rootParams[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    rootParams[3].Descriptor.ShaderRegister = 1;
+    rootParams[3].Descriptor.RegisterSpace = 0;
 
     D3D12_STATIC_SAMPLER_DESC sampler = {};
     sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
@@ -669,7 +786,7 @@ for (uint i = 0; i < lightCount; i++) {
     ibSampler.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE;
     ibSampler.MinLOD = 0;
     ibSampler.MaxLOD = D3D12_FLOAT32_MAX;
-    ibSampler.ShaderRegister = 1;  
+    ibSampler.ShaderRegister = 1;
     ibSampler.RegisterSpace = 0;
     ibSampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
@@ -684,7 +801,7 @@ for (uint i = 0; i < lightCount; i++) {
     shadowCmpSampler.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE;
     shadowCmpSampler.MinLOD = 0;
     shadowCmpSampler.MaxLOD = 0;
-    shadowCmpSampler.ShaderRegister = 2;   
+    shadowCmpSampler.ShaderRegister = 2;
     shadowCmpSampler.RegisterSpace = 0;
     shadowCmpSampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
@@ -699,7 +816,7 @@ for (uint i = 0; i < lightCount; i++) {
     depthReadSampler.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE;
     depthReadSampler.MinLOD = 0;
     depthReadSampler.MaxLOD = 0;
-    depthReadSampler.ShaderRegister = 3;  
+    depthReadSampler.ShaderRegister = 3;
     depthReadSampler.RegisterSpace = 0;
     depthReadSampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
@@ -708,7 +825,7 @@ for (uint i = 0; i < lightCount; i++) {
     };
 
     D3D12_ROOT_SIGNATURE_DESC rootSigDesc = {};
-    rootSigDesc.NumParameters = 3;
+    rootSigDesc.NumParameters = 4;
     rootSigDesc.pParameters = rootParams;
     rootSigDesc.NumStaticSamplers = 4;
     rootSigDesc.pStaticSamplers = samplers;
@@ -767,7 +884,7 @@ for (uint i = 0; i < lightCount; i++) {
     psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
 
     psoDesc.SampleMask = UINT_MAX;
-    psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; 
+    psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     psoDesc.NumRenderTargets = 1;
     psoDesc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
     psoDesc.DSVFormat = DXGI_FORMAT_UNKNOWN;
@@ -964,6 +1081,15 @@ void RenderingSystem::Render(ID3D12GraphicsCommandList* cmdList,
 
     cmdList->IASetVertexBuffers(0, 1, &m_fullscreenVBView);
     cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+
+    cmdList->SetGraphicsRootConstantBufferView(
+        3, m_atmosphereCB->GetGPUVirtualAddress()
+        + m_atmosphereFrameCounter * sizeof(AtmosphereCB));
+
+
+    m_atmosphereFrameCounter = (m_atmosphereFrameCounter + 1) % 2;
+
+
     cmdList->DrawInstanced(4, 1, 0, 0);
 
     RenderLightGizmos(cmdList, m_lightingRTV, objects[0].viewProj);
