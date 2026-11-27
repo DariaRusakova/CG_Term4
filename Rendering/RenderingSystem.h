@@ -11,6 +11,7 @@
 #include "Shaders/DeferredLightPass.h"
 #include "Projectile.h"
 #include "../Atmosphere/Atmosphere.h"
+#include "../Shadows/RayTracedShadows.h"
 
 class RenderingSystem {
 public:
@@ -32,6 +33,9 @@ public:
         DirectX::XMFLOAT4X4 lightViewProj[4] = {};
         DirectX::XMFLOAT4   cascadeSplits = {};
         DirectX::XMFLOAT4   lightDirection = {};
+
+        D3D12_GPU_DESCRIPTOR_HANDLE rtShadowSRV = {}; 
+        UINT rtShadowMode = 0;                       
     };
 
     struct alignas(256) LightVisConstants  {
@@ -53,7 +57,10 @@ public:
         ID3D12RootSignature* geometryRootSig,
         ID3D12PipelineState* geometryPSO,
         const RenderData* objects,
-        UINT objectCount);
+        UINT objectCount,
+        D3D12_GPU_DESCRIPTOR_HANDLE rtShadowSRV,
+        UINT rtShadowMode,
+        RayTracedShadows* rtShadows = nullptr);
 
     void AddLight(const Light& light);
     void ClearLights();
@@ -103,6 +110,12 @@ public:
 
     void EnsureVelocitySRV(ID3D12Device* device, ID3D12Resource* velocityResource);
     D3D12_GPU_DESCRIPTOR_HANDLE GetVelocitySRVGPU() const { return m_velocitySRVGPU; }
+
+    void EnsureRtShadowUav(ID3D12Device* device, ID3D12Resource* rtShadowResource);
+    void EnsureRtShadowSrv(ID3D12Device* device, ID3D12Resource* rtShadowResource);
+    D3D12_GPU_DESCRIPTOR_HANDLE GetRtShadowSrvGpuHandle() const;
+    UINT GetRtShadowUavSlot() const { return kRtShadowUavSlot; }
+    UINT GetRtShadowSrvSlot() const { return kRtShadowSrvSlot; }
 
     void SetAtmosphereParams(const AtmosphereParams& p,
         const DirectX::XMMATRIX& viewProjNoJitter,
@@ -195,6 +208,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_blitPSO;
 
     static constexpr int kHistorySRVCount = 10;
+    static constexpr UINT kRtShadowUavSlot = 21;
+    static constexpr UINT kRtShadowSrvSlot = 22;
+
     Microsoft::WRL::ComPtr<ID3D12Resource> m_historySRVResource[kHistorySRVCount];
     bool m_historySRVCreated[kHistorySRVCount] = {};
 
@@ -206,5 +222,8 @@ private:
     UINT  m_atmosphereFrameCounter = 0;
     AtmosphereParams m_atmosphereParams;
     void CreateAtmosphereBuffer(ID3D12Device* device);
+
+    D3D12_GPU_DESCRIPTOR_HANDLE m_rtShadowSRV = {};
+    UINT m_rtShadowMode = 0;
 
 };

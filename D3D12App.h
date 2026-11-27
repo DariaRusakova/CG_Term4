@@ -19,6 +19,7 @@
 #include "Shadows/ShadowMap.h"
 #include "Shadows/TAA.h"
 #include "Atmosphere/Atmosphere.h"
+#include "Shadows/RayTracedShadows.h"
 
 struct alignas(256) SceneConstantBuffer {
     DirectX::XMFLOAT4X4 worldViewProj;      
@@ -96,6 +97,8 @@ public:
 
     void ToggleSuperSampling();
     bool IsSuperSamplingEnabled() const;
+
+    RTShadowMode GetRTShadowMode() const { return m_rtMode; }
 
 private:
     static constexpr uint32_t kFrameCount = 2;
@@ -264,6 +267,18 @@ private:
     std::unique_ptr<ShadowMapSystem> m_shadowMap;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> m_shadowRootSignature;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_shadowPSO;
+
+
+    std::unique_ptr<RayTracedShadows> m_rtShadows;
+    RTShadowMode m_rtMode = RTShadowMode::ShadowMap;
+    float m_sunAngularRadiusDeg = 2.0f;
+    Microsoft::WRL::ComPtr<ID3D12Device5> m_device5;
+    std::vector<int> m_rtBlasByObject;
+    std::vector<D3D12_RAYTRACING_INSTANCE_DESC> m_rtPreviousInstances;
+    UINT m_rtSampleIndex = 0;
+    void UpdateRTScene();
+    void CollectShadowNodes(QuadNode* node, const DirectX::XMFLOAT3& cameraPos,
+        std::vector<int>& indices);
 
     void CreateShadowPassRootSignature();
     void CreateShadowPassPipelineState();

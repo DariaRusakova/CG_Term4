@@ -29,7 +29,7 @@ void RenderingSystem::Initialize(ID3D12Device* device, UINT width, UINT height) 
 
     m_shadowSrvSlot = GBuffer::GB_COUNT + 3; 
     const UINT kTotalDescriptors = GBuffer::GB_COUNT + 3 + 1 + 1
-        + kHistorySRVCount + 1 + 4; 
+        + kHistorySRVCount + 1 + 4 + 2; 
 
     D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc = {};
     srvHeapDesc.NumDescriptors = kTotalDescriptors;
@@ -45,6 +45,25 @@ void RenderingSystem::Initialize(ID3D12Device* device, UINT width, UINT height) 
     UINT rtvSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     UINT srvSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     m_srvDescriptorSize = srvSize;
+
+    // A valid null SRV for shadow-free frames; never sample the lighting target itself.
+    D3D12_SHADER_RESOURCE_VIEW_DESC nullShadow = {};
+    nullShadow.Format = DXGI_FORMAT_R32G32_FLOAT;
+    nullShadow.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    nullShadow.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    nullShadow.Texture2D.MipLevels = 1;
+    auto nullHandle = m_gbufferSrvHeap->GetCPUDescriptorHandleForHeapStart();
+    nullHandle.ptr += UINT64(kRtShadowSrvSlot) * srvSize;
+    device->CreateShaderResourceView(nullptr, &nullShadow, nullHandle);
+    D3D12_SHADER_RESOURCE_VIEW_DESC nullCascade = {};
+    nullCascade.Format = DXGI_FORMAT_R32_FLOAT;
+    nullCascade.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    nullCascade.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    nullCascade.Texture2DArray.MipLevels = 1;
+    nullCascade.Texture2DArray.ArraySize = 4;
+    nullHandle = m_gbufferSrvHeap->GetCPUDescriptorHandleForHeapStart();
+    nullHandle.ptr += UINT64(m_shadowSrvSlot) * srvSize;
+    device->CreateShaderResourceView(nullptr, &nullCascade, nullHandle);
 
     m_gbuffer->Initialize(device, width, height);
 
@@ -361,6 +380,23 @@ void RenderingSystem::SetAtmosphereParams(const AtmosphereParams& p,
         p.fogEnabled ? 1.0f : 0.0f);
     cb.cameraPos = XMFLOAT4(cameraPos.x, cameraPos.y, cameraPos.z, 0.0f);
     cb.resolution = XMFLOAT4((float)m_width, (float)m_height, 0.0f, 0.0f);
+    cb.fogParams = XMFLOAT4(p.fogDensity, 0.0f, 0.0f, 0.0f);
+
+
+    bool sunBelowHorizon = (p.sunDirection.y > 0.0f);
+    for (auto& l : m_staticLights) {
+        if (l.type == LightType::Directional) {
+            if (sunBelowHorizon) {
+                l.intensity = 0.0f;
+                cb.sunDir.w = 0.0f;
+                cb.sunColor.w = 0.0f;
+            }
+            else {
+                l.intensity = 2.5f;
+            }
+            break;
+        }
+    }
 
     UINT slot = m_atmosphereFrameCounter;
     uint8_t* dst = reinterpret_cast<uint8_t*>(m_atmosphereCBData) + slot * sizeof(AtmosphereCB);
@@ -441,6 +477,7 @@ TextureCube       IrradianceMap   : register(t4);
 TextureCube       PrefilteredMap  : register(t5);
 Texture2D<float4> BRDF_LUT        : register(t6);
 Texture2DArray ShadowMap : register(t7);
+Texture2D<float2> RTShadowTex : register(t8);
 SamplerComparisonState ShadowSampler : register(s2);
 SamplerState DepthReadSampler : register(s3);
 
@@ -467,6 +504,10 @@ cbuffer LightCB : register(b0) {
 
     static const char* psCode_post = R"(
 static const float PI = 3.14159265359;
+
+cbuffer RTModeCB : register(b2) {
+    int rtShadowMode;
+};
 
 float D_GGX(float NdotH, float roughness) {
     float a  = roughness * roughness;
@@ -556,7 +597,7 @@ float SampleShadowSingle(float3 worldPos, float3 N, float3 L, int cascadeIdx) {
     }
 
     float cosTheta = saturate(dot(N, L));
-    float bias = max(0.002 * (1.0 - cosTheta), 0.001);
+    float bias = max(0.005 * (1.0 - cosTheta), 0.003);
 
     float shadowSum = 0.0;
     float2 texelSize = 1.0 / float2(2048.0, 2048.0);
@@ -598,6 +639,37 @@ float SampleShadow(float3 worldPos, float3 N, float3 L, int cascadeIdx) {
     return SampleShadowSingle(worldPos, N, L, cascadeIdx);
 }
 
+float FilterRTShadow(int2 pixel, float3 P, float3 N) {
+    float2 center = RTShadowTex.Load(int3(pixel, 0));
+    float pixelWorld = max(length(ddx(P)), length(ddy(P)));
+    // The ray generator stores tan(angularRadius) * nearest blocker distance.
+    // At contact this tends to zero, so contact shadows stay sharp.
+    float radius = clamp(center.y / max(pixelWorld, 0.001), 0.0, 5.0);
+    if (radius < 0.75) return center.x;
+    uint width, height;
+    RTShadowTex.GetDimensions(width, height);
+    float sum = center.x, weights = 1.0;
+    [loop] for (int y = -2; y <= 2; ++y) {
+        [loop] for (int x = -2; x <= 2; ++x) {
+            if (x == 0 && y == 0) continue;
+            int2 q = pixel + int2(round(float2(x,y) * radius * 0.5));
+            if (any(q < 0) || q.x >= (int)width || q.y >= (int)height) continue;
+            float4 wp = WorldPosTex.Load(int3(q, 0));
+            if (wp.w < 0.5) continue;
+            float3 nq = normalize(NormalTex.Load(int3(q, 0)).xyz * 2.0 - 1.0);
+            float3 delta = wp.xyz - P;
+            float planeError = max(abs(dot(delta,N)), abs(dot(delta,nq)));
+            float w = exp(-0.5 * float(x*x+y*y)) * pow(saturate(dot(N,nq)), 32.0);
+            w *= exp(-planeError / max(0.05, pixelWorld * 0.15));
+            // Reject disconnected surfaces even when their normals match.
+            if (length(delta) > pixelWorld * (length(float2(q-pixel)) + 1.0) * 2.0) continue;
+            sum += RTShadowTex.Load(int3(q, 0)).x * w;
+            weights += w;
+        }
+    }
+    return saturate(sum / weights);
+}
+
 float4 main(float4 position : SV_POSITION) : SV_TARGET {
     int3 texPos = int3(position.xy, 0);
 
@@ -620,15 +692,23 @@ for (uint i = 0; i < lightCount; i++) {
     uint type = (uint)lights[i].position_type.w;
     float3 L;
     float attenuation = 1.0;
-
+    float sunHorizonFade = 1.0;
     float shadow = 1.0;
     if (type == 1) {
         L = normalize(-lights[i].direction.xyz);
-
-        if (i == 0) {
-            float viewDepth = length(worldPos.xyz - cameraPos.xyz);
-            int cascade = SelectCascade(viewDepth);
-            shadow = SampleShadow(worldPos.xyz, N, L, cascade);
+        sunHorizonFade = saturate(-lights[i].direction.y * 20.0);
+        if (sunHorizonFade > 0.01) {
+            if (i == 0 && (rtShadowMode == 1 || rtShadowMode == 2)) {
+                // RT shadows
+                float2 rt = RTShadowTex.Load(texPos).rg;
+                shadow = (rtShadowMode == 2) ? FilterRTShadow(texPos.xy, worldPos.xyz, N) : rt.x;
+            } else if (i == 0 && rtShadowMode == 3) {
+                float viewDepth = length(worldPos.xyz - cameraPos.xyz);
+                int cascade = SelectCascade(viewDepth);
+                shadow = SampleShadow(worldPos.xyz, N, L, cascade);
+            }
+        } else {
+            shadow = 1.0;
         }
     }
     else {
@@ -642,21 +722,13 @@ for (uint i = 0; i < lightCount; i++) {
 
     float3 radiance = lights[i].color_intensity.rgb *
                       lights[i].color_intensity.a * attenuation;
-
+    if (type == 1) {
+        radiance *= sunHorizonFade;
+    }
     Lo += CookTorrance(N, V, L, radiance, albedo, roughness, metallic) * shadow;
 }
 
-    float ambientShadow = 1.0;
-    if (lightCount > 0 && (uint)lights[0].position_type.w == 1) {
-        float viewDepthA = length(worldPos.xyz - cameraPos.xyz);
-        int cascadeA = SelectCascade(viewDepthA);
-        float3 LA = normalize(-lights[0].direction.xyz);
-        ambientShadow = SampleShadow(worldPos.xyz, N, LA, cascadeA);
-    }
-
-    float ambientFactor = lerp(0.5, 1.0, ambientShadow);
-
-    float3 ambient = IBL(N, V, albedo, roughness, metallic) * ao * ambientFactor;
+    float3 ambient = IBL(N, V, albedo, roughness, metallic) * ao;
     float3 color = ambient + Lo;
 
     if (dot(worldPos.xyz, worldPos.xyz) < 0.0001) {
@@ -674,6 +746,25 @@ for (uint i = 0; i < lightCount; i++) {
             float3 transmittance;
             color = AtmosphereColor(viewDir, camPos, 1e6, sunDirWorld,
                                     betaR, betaM, gAtm, transmittance);
+
+            float cosSun = dot(viewDir, sunDirWorld);
+            float sunHeight = saturate(sunDirWorld.y); 
+            float3 sunsetColor = float3(1.0, 0.2, 0.05);
+            float3 sunColor = lerp(sunsetColor, float3(1.0, 1.0, 1.0), smoothstep(0.0, 0.3, sunHeight));
+
+            float discIntensity = lerp(5.0, 50.0, smoothstep(0.0, 0.3, sunHeight));
+
+            float sunDisc = smoothstep(0.99990, 0.99995, cosSun);
+            color += sunColor * (sunDisc * discIntensity);
+
+            float haloInner = smoothstep(0.99990, 0.99995, cosSun);
+            float haloOuter = smoothstep(0.99600, 0.99800, cosSun);
+            float haloRing  = saturate(haloOuter - haloInner);
+            color += sunColor * (haloRing * 3.0);
+
+            float sunGlow = pow(saturate(cosSun), 128.0);
+            color += sunColor * (sunGlow * 1.0);
+
         } else {
             float2 uv = position.xy / atm_resolution.xy;
             float3 skyTop    = float3(0.15, 0.20, 0.30);
@@ -691,7 +782,7 @@ for (uint i = 0; i < lightCount; i++) {
         float3 viewDir = normalize(worldPos.xyz - camPos);
         float dist = length(worldPos.xyz - camPos);
         float3 transmittance;
-        float3 atmColor = AtmosphereColor(viewDir, camPos, dist, sunDirWorld,
+        float3 atmColor = AtmosphereColorFog(viewDir, camPos, dist, sunDirWorld,
                                           betaR, betaM, gAtm, transmittance);
         color = color * transmittance + atmColor;
     }
@@ -737,7 +828,7 @@ for (uint i = 0; i < lightCount; i++) {
     iblRange.RegisterSpace = 0;
     iblRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
-    D3D12_ROOT_PARAMETER rootParams[4] = {};
+    D3D12_ROOT_PARAMETER rootParams[6] = {};
 
     rootParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     rootParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -758,6 +849,24 @@ for (uint i = 0; i < lightCount; i++) {
     rootParams[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     rootParams[3].Descriptor.ShaderRegister = 1;
     rootParams[3].Descriptor.RegisterSpace = 0;
+
+    rootParams[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rootParams[4].Constants.Num32BitValues = 1;
+    rootParams[4].Constants.ShaderRegister = 2;
+    rootParams[4].Constants.RegisterSpace = 0;
+    rootParams[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_DESCRIPTOR_RANGE rtRange = {};
+    rtRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    rtRange.NumDescriptors = 1;
+    rtRange.BaseShaderRegister = 8;
+    rtRange.RegisterSpace = 0;
+    rtRange.OffsetInDescriptorsFromTableStart = 0;
+
+    rootParams[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rootParams[5].DescriptorTable.NumDescriptorRanges = 1;
+    rootParams[5].DescriptorTable.pDescriptorRanges = &rtRange;
+    rootParams[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
     D3D12_STATIC_SAMPLER_DESC sampler = {};
     sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
@@ -825,7 +934,7 @@ for (uint i = 0; i < lightCount; i++) {
     };
 
     D3D12_ROOT_SIGNATURE_DESC rootSigDesc = {};
-    rootSigDesc.NumParameters = 4;
+    rootSigDesc.NumParameters = 6;
     rootSigDesc.pParameters = rootParams;
     rootSigDesc.NumStaticSamplers = 4;
     rootSigDesc.pStaticSamplers = samplers;
@@ -907,8 +1016,14 @@ void RenderingSystem::Render(ID3D12GraphicsCommandList* cmdList,
     ID3D12RootSignature* geometryRootSig,
     ID3D12PipelineState* geometryPSO,
     const RenderData* objects,
-    UINT objectCount)
+    UINT objectCount,
+    D3D12_GPU_DESCRIPTOR_HANDLE rtShadowSRV,
+    UINT rtShadowMode,
+    RayTracedShadows* rtShadows)
 {
+    m_rtShadowSRV = rtShadowSRV;
+    m_rtShadowMode = rtShadowMode;
+
     if (!objects || objectCount == 0) {
         OutputDebugStringA("Invalid render data\n");
         return;
@@ -929,7 +1044,9 @@ void RenderingSystem::Render(ID3D12GraphicsCommandList* cmdList,
     for (UINT i = 0; i < lightData->lightCount; ++i) {
         const Light& light = m_lights[i];
         lightData->lights[i].position_type = light.GetAsFloat4();
-        lightData->lights[i].direction = light.GetDirectionAsFloat4();
+        lightData->lights[i].direction = (light.type == LightType::Directional)
+            ? XMFLOAT4(m_atmosphereParams.sunDirection.x, m_atmosphereParams.sunDirection.y,
+                m_atmosphereParams.sunDirection.z, 0.0f) : light.GetDirectionAsFloat4();
         lightData->lights[i].color_intensity = XMFLOAT4(light.color.x, light.color.y,
             light.color.z, light.intensity);
         lightData->lights[i].range_spotAngle = XMFLOAT4(light.range, light.spotAngle, 0, 0);
@@ -980,7 +1097,7 @@ void RenderingSystem::Render(ID3D12GraphicsCommandList* cmdList,
     cmdList->RSSetScissorRects(1, &sc);
 
     float albedoClear[] = { 0.0f, 0.0f, 0.0f, 1.0f };
-    float dataClear[] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    float dataClear[] = { 0.0f, 0.0f, 0.0f, 0.0f };
     float pbrClear[] = { 1.0f, 0.0f, 1.0f, 1.0f };
     float velocityClear[] = { 0.0f, 0.0f, 0.0f, 1.0f };
 
@@ -1045,10 +1162,14 @@ void RenderingSystem::Render(ID3D12GraphicsCommandList* cmdList,
         barriers[i].Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
         barriers[i].Transition.pResource = m_gbuffer->GetResource((GBuffer::GBufferType)i);
         barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
         barriers[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     }
     cmdList->ResourceBarrier(GBuffer::GB_COUNT, barriers);
+
+    if (rtShadows && (rtShadowMode == 1 || rtShadowMode == 2)) {
+        rtShadows->DispatchRays(cmdList);
+    }
 
     cmdList->SetGraphicsRootSignature(m_lightingRootSig.Get());
     cmdList->SetPipelineState(m_lightingPSO.Get());
@@ -1086,9 +1207,15 @@ void RenderingSystem::Render(ID3D12GraphicsCommandList* cmdList,
         3, m_atmosphereCB->GetGPUVirtualAddress()
         + m_atmosphereFrameCounter * sizeof(AtmosphereCB));
 
+    cmdList->SetGraphicsRoot32BitConstant(4, m_rtShadowMode, 0);
+
+    {
+        D3D12_GPU_DESCRIPTOR_HANDLE rtSrv = m_rtShadowSRV;
+        if (rtSrv.ptr == 0) rtSrv = GetRtShadowSrvGpuHandle();
+        cmdList->SetGraphicsRootDescriptorTable(5, rtSrv);
+    }
 
     m_atmosphereFrameCounter = (m_atmosphereFrameCounter + 1) % 2;
-
 
     cmdList->DrawInstanced(4, 1, 0, 0);
 
@@ -1109,7 +1236,7 @@ void RenderingSystem::Render(ID3D12GraphicsCommandList* cmdList,
         barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barriers[i].Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
         barriers[i].Transition.pResource = m_gbuffer->GetResource((GBuffer::GBufferType)i);
-        barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
         barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barriers[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     }
@@ -1681,4 +1808,48 @@ void RenderingSystem::EnsureVelocitySRV(ID3D12Device* device,
     char buf[128];
     sprintf_s(buf, "[RS] Velocity SRV created at slot %u\n", velocitySlot);
     OutputDebugStringA(buf);
+}
+
+
+void RenderingSystem::EnsureRtShadowUav(ID3D12Device* device,
+    ID3D12Resource* rtShadowResource)
+{
+    if (!rtShadowResource) return;
+
+    D3D12_CPU_DESCRIPTOR_HANDLE h =
+        m_gbufferSrvHeap->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += (UINT64)kRtShadowUavSlot * m_srvDescriptorSize;
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = DXGI_FORMAT_R32G32_FLOAT;
+    ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+
+    device->CreateUnorderedAccessView(rtShadowResource, nullptr, &ud, h);
+}
+
+void RenderingSystem::EnsureRtShadowSrv(ID3D12Device* device,
+    ID3D12Resource* rtShadowResource)
+{
+    if (!rtShadowResource) return;
+
+    D3D12_CPU_DESCRIPTOR_HANDLE h =
+        m_gbufferSrvHeap->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += (UINT64)kRtShadowSrvSlot * m_srvDescriptorSize;
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = DXGI_FORMAT_R32G32_FLOAT;
+    sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sd.Texture2D.MipLevels = 1;
+    sd.Texture2D.MostDetailedMip = 0;
+
+    device->CreateShaderResourceView(rtShadowResource, &sd, h);
+}
+
+D3D12_GPU_DESCRIPTOR_HANDLE RenderingSystem::GetRtShadowSrvGpuHandle() const
+{
+    D3D12_GPU_DESCRIPTOR_HANDLE gh =
+        m_gbufferSrvHeap->GetGPUDescriptorHandleForHeapStart();
+    gh.ptr += (UINT64)kRtShadowSrvSlot * m_srvDescriptorSize;
+    return gh;
 }

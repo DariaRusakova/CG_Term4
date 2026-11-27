@@ -12,6 +12,7 @@ struct AtmosphereParams {
     float mieG = 0.76f;
     float atmosphereHeight = 60000.0f;
     float planetRadius = 6371000.0f;
+    float fogDensity = 1.0f;
 
     bool skyEnabled = true;
     bool fogEnabled = true;
@@ -28,6 +29,7 @@ struct alignas(256) AtmosphereCB {
     DirectX::XMFLOAT4   misc;          
     DirectX::XMFLOAT4   cameraPos;     
     DirectX::XMFLOAT4   resolution; 
+    DirectX::XMFLOAT4   fogParams;
 };
 static_assert(sizeof(AtmosphereCB) == 256, "AtmosphereCB must be 256 bytes");
 

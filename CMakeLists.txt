@@ -23,6 +23,7 @@ set(SOURCES
     Rendering/Light.cpp
     Shadows/ShadowMap.cpp
     Shadows/TAA.cpp 
+    Shadows/RayTracedShadows.cpp
     libs/DDSTextureLoader12.cpp
 )
 
@@ -46,10 +47,21 @@ target_link_libraries(D3D12SponzaRenderer
     d3dcompiler
     user32
     shell32
+    dxcompiler
+    dxguid
 )
 
 add_custom_command(TARGET D3D12SponzaRenderer POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         ${CMAKE_CURRENT_SOURCE_DIR}/assets
         $<TARGET_FILE_DIR:D3D12SponzaRenderer>/assets
+)
+
+add_custom_command(TARGET D3D12SponzaRenderer POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/dxcompiler.dll"
+        $<TARGET_FILE_DIR:D3D12SponzaRenderer>
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/dxil.dll"
+        $<TARGET_FILE_DIR:D3D12SponzaRenderer>
 )

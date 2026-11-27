@@ -7,18 +7,18 @@ void GBuffer::Initialize(ID3D12Device* device, UINT width, UINT height) {
 
     DXGI_FORMAT formats[GB_COUNT] = {
         DXGI_FORMAT_R8G8B8A8_UNORM,
-        DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
         DXGI_FORMAT_R16G16B16A16_FLOAT,
         DXGI_FORMAT_R8G8B8A8_UNORM,
         DXGI_FORMAT_R16G16_FLOAT    
     };
 
     D3D12_CLEAR_VALUE clearValues[GB_COUNT] = {
-        { DXGI_FORMAT_R8G8B8A8_UNORM,     { 0.0f, 0.0f, 0.0f, 1.0f } },
-        { DXGI_FORMAT_R16G16B16A16_FLOAT, { 0.0f, 0.0f, 0.0f, 1.0f } },
-        { DXGI_FORMAT_R16G16B16A16_FLOAT, { 0.0f, 0.0f, 0.0f, 1.0f } },
-        { DXGI_FORMAT_R8G8B8A8_UNORM,     { 1.0f, 0.0f, 1.0f, 1.0f } },
-        { DXGI_FORMAT_R16G16_FLOAT,       { 0.0f, 0.0f, 0.0f, 1.0f } }
+        { DXGI_FORMAT_R8G8B8A8_UNORM,     { 0.0f, 0.0f, 0.0f, 1.0f } },  // ALBEDO
+        { DXGI_FORMAT_R32G32B32A32_FLOAT, { 0.0f, 0.0f, 0.0f, 0.0f } },  // WORLD_POS
+        { DXGI_FORMAT_R16G16B16A16_FLOAT, { 0.0f, 0.0f, 0.0f, 0.0f } },  // NORMAL
+        { DXGI_FORMAT_R8G8B8A8_UNORM,     { 1.0f, 0.0f, 1.0f, 1.0f } },  // PBR
+        { DXGI_FORMAT_R16G16_FLOAT,       { 0.0f, 0.0f, 0.0f, 1.0f } }   // VELOCITY
     };
 
     for (int i = 0; i < GB_COUNT; ++i) {
@@ -63,7 +63,7 @@ void GBuffer::CreateDescriptors(ID3D12Device* device,
     UINT srvDescriptorSize) {
     DXGI_FORMAT formats[GB_COUNT] = {
         DXGI_FORMAT_R8G8B8A8_UNORM,
-        DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
         DXGI_FORMAT_R16G16B16A16_FLOAT,
         DXGI_FORMAT_R8G8B8A8_UNORM,
         DXGI_FORMAT_R16G16_FLOAT

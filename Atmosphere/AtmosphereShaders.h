@@ -4,7 +4,7 @@ namespace AtmosphereShaders {
 
     static const char* HLSL = R"(
     cbuffer AtmosphereCB : register(b1) {
-        float4x4 atm_invViewProj;
+        row_major float4x4 atm_invViewProj;
         float4x4 atm_viewProj;
         float4   atm_sunDir;        
         float4   atm_sunColor;     
@@ -13,6 +13,7 @@ namespace AtmosphereShaders {
         float4   atm_misc;       
         float4   atm_cameraPos;
         float4   atm_resolution;
+        float4   atm_fogParams;
     };
 
     static const float ATM_PI = 3.14159265;
@@ -74,6 +75,42 @@ namespace AtmosphereShaders {
 
         float3 inscatter = betaR * phaseR + betaM * phaseM;
         float3 L = atm_sunColor.rgb * atm_sunDir.w;  // intensity
+        float3 color = L * inscatter * T_sun * (1.0 - T_view);
+
+        transmittance = T_view;
+        return color;
+    }
+
+    float3 AtmosphereColorFog(float3 viewDir, float3 camPos, float dist,
+                              float3 sunDir,
+                              float3 betaR, float3 betaM, float g,
+                              out float3 transmittance)
+    {
+        float atmH  = atm_misc.x;
+        float camH01 = saturate(camPos.y / atmH);
+        float HR01 = 0.25;
+        float HM01 = 0.02;
+
+        float sampleDist = min(dist, 60000.0);
+
+        float cosTheta = dot(viewDir, sunDir);
+
+        float3 odView = Atm_IntegrateOD(camH01, viewDir.y, sampleDist,
+                                        betaR, betaM, HR01, HM01)
+                        * max(atm_fogParams.x, 1.0);   // <- множитель тумана
+
+        float midH01 = saturate(camH01 + viewDir.y * sampleDist / (2.0 * atmH));
+        float3 odSun = Atm_IntegrateOD(midH01, sunDir.y, 60000.0,
+                                       betaR, betaM, HR01, HM01);
+
+        float3 T_view = exp(-odView);
+        float3 T_sun  = exp(-odSun);
+
+        float phaseR = Atm_PhaseR(cosTheta);
+        float phaseM = Atm_PhaseM(cosTheta, g);
+
+        float3 inscatter = betaR * phaseR + betaM * phaseM;
+        float3 L = atm_sunColor.rgb * atm_sunDir.w;
         float3 color = L * inscatter * T_sun * (1.0 - T_view);
 
         transmittance = T_view;

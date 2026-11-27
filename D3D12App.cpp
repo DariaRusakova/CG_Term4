@@ -156,6 +156,11 @@ void D3D12App::CreateDevice() {
 
         if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&m_device)))) {
             OutputDebugStringA("Device created\n");
+
+            if (FAILED(m_device->QueryInterface(IID_PPV_ARGS(&m_device5)))) {
+                OutputDebugStringA("[DXR] ID3D12Device5 not available\n");
+            }
+
             return;
         }
     }
@@ -484,6 +489,51 @@ bool D3D12App::Initialize(HWND hwnd) {
         m_commandQueue->ExecuteCommandLists(1, lists);
         WaitForGpu();
 
+        {
+
+            for (size_t i = 0; i < m_objects.size(); ++i) {
+                if (!m_objects[i].vertexBuffer || !m_objects[i].indexBuffer) {
+                    char b[128];
+                    sprintf_s(b, "[Scene] Object %zu has NULL buffers!\n", i);
+                    OutputDebugStringA(b);
+                }
+            }
+
+            m_rtShadows = std::make_unique<RayTracedShadows>();
+            ThrowIfFailed(m_commandAllocators[0]->Reset());
+            ThrowIfFailed(m_commandList->Reset(m_commandAllocators[0].Get(), nullptr));
+
+            bool rtOK = m_rtShadows->Initialize(m_device.Get(), m_commandList.Get(), kWidth, kHeight);
+
+            if (rtOK) {
+                m_rtBlasByObject.assign(m_objects.size(), -1);
+                for (size_t i = 0; i < m_objects.size(); ++i) {
+                    const auto& obj = m_objects[i];
+                    if (obj.indexCount == 0) continue;
+
+                    UINT count = i < m_terrainMeshCount
+                        ? UINT((m_terrainConfig.gridRes-1)*(m_terrainConfig.gridRes-1)*6)
+                        : obj.indexCount;
+                    if (!m_rtShadows->BuildBLAS(m_commandList.Get(), obj.vertexBuffer.Get(),
+                        (UINT)obj.vertices.size(), sizeof(Vertex), obj.indexBuffer.Get(), count))
+                        throw std::runtime_error("RT BLAS build failed");
+                    m_rtBlasByObject[i] = m_rtShadows->GetBLASCount()-1;
+                }
+                UpdateRTScene();
+            }
+            else {
+                OutputDebugStringA("[RT] Not supported or failed to init — using shadow maps\n");
+                m_rtShadows.reset();
+            }
+
+            ThrowIfFailed(m_commandList->Close());
+            ID3D12CommandList* lists2[] = { m_commandList.Get() };
+            m_commandQueue->ExecuteCommandLists(1, lists2);
+            WaitForGpu();
+
+            if (rtOK) OutputDebugStringA("[RT] Shadows ready\n");
+        }
+
         for (auto& obj : m_objects) {
             obj.vbUpload.Reset();
             obj.ibUpload.Reset();
@@ -500,7 +550,7 @@ bool D3D12App::Initialize(HWND hwnd) {
         m_taa = std::make_unique<TAASystem>();
         m_taa->Initialize(m_device.Get(), kWidth, kHeight);
         m_taa->SetEnabled(false); 
-        OutputDebugStringA("[TAA] System ready (toggle: F8)\n");
+        OutputDebugStringA("[TAA] System ready (toggle: T)\n");
 
         m_sunDirection = XMFLOAT3(0.6f, -0.25f, 0.4f);
 
@@ -519,6 +569,7 @@ bool D3D12App::Initialize(HWND hwnd) {
             m_sunYaw = atan2f(XMVectorGetX(d), XMVectorGetZ(d));
         }
 
+        m_camera.SaveCurrentAsPrev();
         OutputDebugStringA("\n=== Scene Init Complete ===\n");
         return true;
     }
@@ -686,7 +737,7 @@ void D3D12App::CreateGeometryPassPipelineState() {
     psoDesc.NumRenderTargets = 5;
 
     psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-    psoDesc.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    psoDesc.RTVFormats[1] = DXGI_FORMAT_R32G32B32A32_FLOAT;
     psoDesc.RTVFormats[2] = DXGI_FORMAT_R16G16B16A16_FLOAT;
     psoDesc.RTVFormats[3] = DXGI_FORMAT_R8G8B8A8_UNORM;
     psoDesc.RTVFormats[4] = DXGI_FORMAT_R16G16_FLOAT;
@@ -721,10 +772,8 @@ void D3D12App::RenderFrame() {
         m_prevKeyN = m_keyN;
         m_prevKeyM = m_keyM;
         m_prevKeyB = m_keyB;
-
-        // === Поворот солнца (Z/X — yaw, C/V — pitch) ===
         {
-            float dt = 0.016f;  // будет перезаписан ниже, но для плавности OK
+            float dt = 0.016f;
             if (m_keyZ) m_sunYaw += 0.8f * dt;
             if (m_keyX) m_sunYaw -= 0.8f * dt;
             if (m_keyC) m_sunPitch += 0.8f * dt;
@@ -734,6 +783,59 @@ void D3D12App::RenderFrame() {
         }
 
         WaitForPreviousFrame();
+
+        static LARGE_INTEGER freq = {};
+        static LARGE_INTEGER last = {};
+        if (freq.QuadPart == 0) {
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&last);
+        }
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        float deltaTime = float(now.QuadPart - last.QuadPart) / float(freq.QuadPart);
+        last = now;
+
+        if (deltaTime > 0.1f) deltaTime = 0.1f;
+        m_totalTime += deltaTime;
+
+        {
+            if (m_keyR && !m_prevKeyR) {
+                ResetCamera();
+            }
+            m_prevKeyR = m_keyR;
+
+            float moveSpeed = 500.0f;
+
+            if (GetAsyncKeyState(VK_SHIFT) & 0x8000) {
+                moveSpeed *= 3.0f;
+            }
+
+            float forward = 0.0f;
+            float right = 0.0f;
+            float up = 0.0f;
+
+            if (m_keyW) forward += 1.0f;
+            if (m_keyS) forward -= 1.0f;
+            if (m_keyD) right -= 1.0f;
+            if (m_keyA) right += 1.0f;
+            if (m_keyE) up += 1.0f;
+            if (m_keyQ) up -= 1.0f;
+
+            if (forward != 0.0f || right != 0.0f || up != 0.0f) {
+                float len = sqrtf(forward * forward + right * right + up * up);
+                if (len > 1e-6f) {
+                    forward /= len;
+                    right /= len;
+                    up /= len;
+                }
+                float dist = moveSpeed * deltaTime;
+                m_camera.Move(forward * dist, right * dist, up * dist);
+            }
+        }
+
+        cameraPos = m_camera.GetPosition();
+        if (m_taa && (m_terrainAnimEnabled || m_keyZ || m_keyX || m_keyC || m_keyV))
+            m_taa->InvalidateHistory();
 
         ThrowIfFailed(m_commandAllocators[m_frameIndex]->Reset());
         ThrowIfFailed(m_commandList->Reset(m_commandAllocators[m_frameIndex].Get(), nullptr));
@@ -875,55 +977,6 @@ void D3D12App::RenderFrame() {
 
 
 
-        static LARGE_INTEGER freq = {};
-        static LARGE_INTEGER last = {};
-        if (freq.QuadPart == 0) {
-            QueryPerformanceFrequency(&freq);
-            QueryPerformanceCounter(&last);
-        }
-        LARGE_INTEGER now;
-        QueryPerformanceCounter(&now);
-        float deltaTime = float(now.QuadPart - last.QuadPart) / float(freq.QuadPart);
-        last = now;
-
-        if (deltaTime > 0.1f) deltaTime = 0.1f;
-        m_totalTime += deltaTime;
-
-        {
-            if (m_keyR && !m_prevKeyR) {
-                ResetCamera();
-            }
-            m_prevKeyR = m_keyR;
-
-            float moveSpeed = 500.0f;   
-
-            if (GetAsyncKeyState(VK_SHIFT) & 0x8000) {
-                moveSpeed *= 3.0f;
-            }
-
-            float forward = 0.0f;
-            float right = 0.0f;
-            float up = 0.0f;
-
-            if (m_keyW) forward += 1.0f;
-            if (m_keyS) forward -= 1.0f;
-            if (m_keyD) right -= 1.0f;
-            if (m_keyA) right += 1.0f;
-            if (m_keyE) up += 1.0f;
-            if (m_keyQ) up -= 1.0f;
-
-            if (forward != 0.0f || right != 0.0f || up != 0.0f) {
-                float len = sqrtf(forward * forward + right * right + up * up);
-                if (len > 1e-6f) {
-                    forward /= len;
-                    right /= len;
-                    up /= len;
-                }
-                float dist = moveSpeed * deltaTime;
-                m_camera.Move(forward * dist, right * dist, up * dist);
-            }
-        }
-
         UpdateConstantBuffer(m_frameIndex);
 
         m_shootCooldown = std::max(0.0f, m_shootCooldown - deltaTime);
@@ -931,7 +984,38 @@ void D3D12App::RenderFrame() {
         m_renderingSystem->Update(deltaTime);
         m_renderingSystem->SetGlobalIntensity(m_lightIntensity);
 
-        RenderShadowPass(m_commandList.Get());
+        bool rtActive = m_rtShadows &&
+            (m_rtMode == RTShadowMode::Hard || m_rtMode == RTShadowMode::Soft);
+        if (rtActive) {
+            XMMATRIX viewNJ = m_camera.GetViewMatrix();
+            XMMATRIX projNJ = m_camera.GetProjectionMatrixNoJitter();
+            XMMATRIX invVP = XMMatrixInverse(nullptr, viewNJ * projNJ);
+
+            UpdateRTScene();
+            m_rtShadows->SetMode(m_rtMode);
+            m_rtShadows->UpdateParams(
+                m_sunDirection, cameraPos, invVP,
+                m_atmosphereParams.sunIntensity,
+                m_sunAngularRadiusDeg,
+                m_rtMode,
+                IsTAAEnabled() ? m_rtSampleIndex++ : 0);
+
+            m_rtShadows->SetGBufferHeap(m_renderingSystem->GetGbufferSrvHeap());
+            m_rtShadows->SetOutputUavSlot(m_renderingSystem->GetRtShadowUavSlot());
+
+            m_renderingSystem->EnsureRtShadowUav(
+                m_device.Get(),
+                m_rtShadows->GetOutputTexture());
+
+
+            m_renderingSystem->EnsureRtShadowSrv(
+                m_device.Get(),
+                m_rtShadows->GetOutputTexture());
+        }
+
+        if (m_rtMode == RTShadowMode::ShadowMap) {
+            RenderShadowPass(m_commandList.Get());
+        }
 
 
         if (m_hwnd) {
@@ -945,20 +1029,26 @@ void D3D12App::RenderFrame() {
             const char* skyStr = m_atmosphereParams.skyEnabled ? "ON" : "OFF";
             const char* fogStr = m_atmosphereParams.fogEnabled ? "ON" : "OFF";
 
+            const char* rtStr = "OFF";
+            if (m_rtShadows) {
+                if (m_rtMode == RTShadowMode::Hard) rtStr = "HARD";
+                else if (m_rtMode == RTShadowMode::Soft) rtStr = "SOFT";
+                else if (m_rtMode == RTShadowMode::ShadowMap) rtStr = "CSM";
+            }
+            else rtStr = "N/A";
+
             sprintf_s(title, sizeof(title),
-                "Terrain LOD - visible: %u   culled: %u   "
-                "TAA: %s   Trail: %s (%d/%d)   Anim: %s   T: %.1f   FPS: %.1f   "
-                "| Atmos: preset=%s sky=%s fog=%s",
-                terrainVisible,
-                culledCount,
+                "Terrain LOD - vis: %u cull: %u  TAA:%s Trail:%s(%d/%d) Anim:%s T:%.1f FPS:%.1f | Atmos:%s sky:%s fog:%s | RT:%s R:%.2f°",
+                terrainVisible, culledCount,
                 IsTAAEnabled() ? "ON" : "OFF",
                 IsSuperSamplingEnabled() ? "ON" : "OFF",
                 m_taa ? m_taa->GetAccumSampleCount() : 0,
                 TAASystem::kMaxAccumSamples,
                 IsTerrainAnimEnabled() ? "ON" : "OFF",
-                m_totalTime,
-                fps,
-                presetStr, skyStr, fogStr);
+                m_totalTime, fps,
+                presetStr, skyStr, fogStr,
+                rtStr, m_sunAngularRadiusDeg);
+
             SetWindowTextA(m_hwnd, title);
         }
 
@@ -971,6 +1061,11 @@ void D3D12App::RenderFrame() {
                 cameraPos);
         }
 
+        D3D12_GPU_DESCRIPTOR_HANDLE rtGPU = {};
+        if (rtActive) {
+            rtGPU = m_renderingSystem->GetRtShadowSrvGpuHandle();
+        }
+
         m_renderingSystem->Render(
             m_commandList.Get(),
             m_depthStencil.Get(),
@@ -979,7 +1074,10 @@ void D3D12App::RenderFrame() {
             m_geometryRootSignature.Get(),
             m_geometryPSO.Get(),
             renderData.data(),
-            (UINT)renderData.size()
+            (UINT)renderData.size(),
+            rtGPU,
+            (UINT)m_rtMode,
+            rtActive ? m_rtShadows.get() : nullptr
         );
 
         D3D12_GPU_DESCRIPTOR_HANDLE sourceSRV =
@@ -1106,6 +1204,48 @@ void D3D12App::OnMouseMove(int x, int y) {
 }
 
 void D3D12App::OnKeyDown(WPARAM wParam) {
+    bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    static bool s_warnedNoRT = false;
+    if (shift && (wParam == 'C' || wParam == 'V' || wParam == 'B' ||
+        wParam == 'N' || wParam == 'M' || wParam == 'S')) {
+        if (wParam == 'C' || wParam == 'S') {
+            m_rtMode = wParam == 'C' ? RTShadowMode::Off : RTShadowMode::ShadowMap;
+            if (m_taa) m_taa->InvalidateHistory();
+            return;
+        }
+        if (!m_rtShadows) {
+            if (!s_warnedNoRT) {
+                OutputDebugStringA("[RT] Not available\n");
+                s_warnedNoRT = true;
+            }
+        }
+        else {
+            if (m_taa) m_taa->InvalidateHistory();
+            s_warnedNoRT = false;
+            switch (wParam) {
+            case 'V': m_rtMode = RTShadowMode::Hard; OutputDebugStringA("[RT] HARD\n"); break;
+            case 'B': m_rtMode = RTShadowMode::Soft; OutputDebugStringA("[RT] SOFT\n"); break;
+            case 'N':
+                m_sunAngularRadiusDeg = std::max(0.0f, m_sunAngularRadiusDeg - 0.25f);
+                {
+                    char b[64];
+                    sprintf_s(b, "[RT] angularRadius = %.2f deg\n", m_sunAngularRadiusDeg);
+                    OutputDebugStringA(b);
+                }
+                break;
+            case 'M':
+                m_sunAngularRadiusDeg = std::min(10.0f, m_sunAngularRadiusDeg + 0.25f);
+                {
+                    char b[64];
+                    sprintf_s(b, "[RT] angularRadius = %.2f deg\n", m_sunAngularRadiusDeg);
+                    OutputDebugStringA(b);
+                }
+                break;
+            }
+        }
+        return;
+    }
+
     switch (wParam) {
     case 'W': m_keyW = true; break;
     case 'S': m_keyS = true; break;
@@ -1349,13 +1489,13 @@ void D3D12App::CreateMeshBuffers(SceneObject& obj) {
     barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barriers[0].Transition.pResource = obj.vertexBuffer.Get();
     barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-    barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    barriers[0].Transition.StateAfter = (D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     barriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 
     barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barriers[1].Transition.pResource = obj.indexBuffer.Get();
     barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-    barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_INDEX_BUFFER;
+    barriers[1].Transition.StateAfter = (D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     barriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 
     m_commandList->ResourceBarrier(2, barriers);
@@ -1893,7 +2033,7 @@ QuadNode* D3D12App::BuildQuadTree(
 
     {
         const float maxModifier = 1.15f;
-        const float maxOffset = 40.0f;
+        const float maxOffset = 250.0f;
 
         AABB worldBounds;
         for (const auto& v : mesh.vertices) {
@@ -1907,7 +2047,7 @@ QuadNode* D3D12App::BuildQuadTree(
         for (const auto& v : mesh.vertices) {
             XMFLOAT3 wp;
             wp.x = v.position.x + centerWorldX;
-            wp.y = v.position.y - 50.0f; 
+            wp.y = v.position.y * 0.85f - maxOffset;
             wp.z = v.position.z + centerWorldZ;
             worldBounds.Expand(wp);
         }
@@ -2086,9 +2226,9 @@ void D3D12App::CreateShadowPassPipelineState() {
     pso.RasterizerState.FrontCounterClockwise = FALSE;
     pso.RasterizerState.DepthClipEnable = TRUE;
 
-    pso.RasterizerState.DepthBias = 0;
-    pso.RasterizerState.SlopeScaledDepthBias = 3.0f;  
-    pso.RasterizerState.DepthBiasClamp = 0.0f;
+    pso.RasterizerState.DepthBias = 1000;            
+    pso.RasterizerState.SlopeScaledDepthBias = 10.0f; 
+    pso.RasterizerState.DepthBiasClamp = 0.01f;       
 
     pso.DepthStencilState.DepthEnable = TRUE;
     pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
@@ -2259,12 +2399,65 @@ void D3D12App::ApplyAtmospherePreset(bool dirty) {
         m_atmosphereParams.rayleighScale = 1.0f;
         m_atmosphereParams.mieScale = 12.0f;
         m_atmosphereParams.mieG = 0.90f;
+        m_atmosphereParams.fogDensity = 20.0f;
         OutputDebugStringA("[Atmosphere] preset: DIRTY\n");
     }
     else {
         m_atmosphereParams.rayleighScale = 1.0f;
         m_atmosphereParams.mieScale = 0.5f;
         m_atmosphereParams.mieG = 0.76f;
+        m_atmosphereParams.fogDensity = 1.0f;
         OutputDebugStringA("[Atmosphere] preset: CLEAN\n");
     }
+}
+void D3D12App::CollectShadowNodes(QuadNode* node, const XMFLOAT3& camera,
+    std::vector<int>& indices) {
+    if (!node) return;
+    float dx = camera.x - node->center.x;
+    float dy = camera.y - node->center.y;
+    float dz = camera.z - node->center.z;
+    float threshold = node->radius * (node->currentlySplit
+        ? m_terrainConfig.mergeFactor : m_terrainConfig.splitFactor);
+    if (!node->IsLeaf() && sqrtf(dx * dx + dy * dy + dz * dz) < threshold) {
+        node->currentlySplit = true;
+        for (auto* child : node->children) CollectShadowNodes(child, camera, indices);
+    }
+    else {
+        node->currentlySplit = false;
+        indices.push_back(node->meshIndex);
+    }
+}
+
+void D3D12App::UpdateRTScene() {
+    std::vector<int> indices;
+    CollectShadowNodes(m_quadRoot, m_camera.GetPosition(), indices);
+    for (UINT i = m_terrainMeshCount; i < m_objects.size(); ++i) indices.push_back((int)i);
+    std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
+    for (int i : indices) {
+        if (i < 0 || i >= (int)m_rtBlasByObject.size() || m_rtBlasByObject[i] < 0) continue;
+        XMMATRIX world = XMLoadFloat4x4(&m_objects[i].world);
+        if ((UINT)i < m_terrainMeshCount && m_terrainAnimEnabled) {
+            float scale = 1.0f + 0.15f * sinf(m_totalTime * 0.5f);
+            float offset = 250.0f * sinf(m_totalTime * 0.3f);
+            world = XMMatrixScaling(1, scale, 1) * XMMatrixTranslation(0, offset, 0) * world;
+        }
+
+        XMFLOAT4X4 transposed;
+        XMStoreFloat4x4(&transposed, XMMatrixTranspose(world));
+        D3D12_RAYTRACING_INSTANCE_DESC inst = {};
+        memcpy(inst.Transform, &transposed, sizeof(inst.Transform));
+        inst.InstanceID = (UINT)i;
+        inst.InstanceMask = 0xff;
+        inst.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+        inst.AccelerationStructure = m_rtShadows->GetBLASAddress(m_rtBlasByObject[i]);
+        instances.push_back(inst);
+    }
+    bool changed = instances.size() != m_rtPreviousInstances.size() ||
+        (!instances.empty() && memcmp(instances.data(), m_rtPreviousInstances.data(),
+            instances.size() * sizeof(instances[0])) != 0);
+    if (!changed) return;
+    if (!m_rtShadows->BuildTLAS(m_commandList.Get(), instances))
+        throw std::runtime_error("RT TLAS build failed");
+    if (m_taa) m_taa->InvalidateHistory();
+    m_rtPreviousInstances = std::move(instances);
 }

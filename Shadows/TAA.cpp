@@ -369,7 +369,9 @@ void TAASystem::CreateResolvePipeline(ID3D12Device* device) {
         }
         history = ClipToAABB(history, uv);
 
-        float blend = saturate(blendFactor);  
+        float motionPixels = length(velocity * resolution);
+        float contrast = length(history.rgb - current.rgb) / max(length(current.rgb), 0.1);
+        float blend = saturate(blendFactor) * exp(-0.15 * motionPixels) * exp(-2.0 * contrast);
         return lerp(current, history, blend);
     }
 )";
