@@ -10,12 +10,15 @@
 #include "../Model/Material.h"
 #include "Shaders/DeferredLightPass.h"
 #include "Projectile.h"
+#include "MeshPipeline.h"
 #include "../Atmosphere/Atmosphere.h"
 #include "../Shadows/RayTracedShadows.h"
 
 class RenderingSystem {
 public:
     struct RenderData {
+        MeshPipeline* meshPipeline = nullptr;
+        bool meshletColors = false;
         ID3D12Resource* vertexBuffer;
         ID3D12Resource* indexBuffer;
         UINT indexCount;

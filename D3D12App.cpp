@@ -112,12 +112,12 @@ static SceneObject CreateUVSphere(float radius, int segments, int rings) {
             uint32_t b = a + segments + 1;
 
             sphere.indices.push_back(a);
-            sphere.indices.push_back(b);
             sphere.indices.push_back(a + 1);
+            sphere.indices.push_back(b);
 
             sphere.indices.push_back(a + 1);
-            sphere.indices.push_back(b);
             sphere.indices.push_back(b + 1);
+            sphere.indices.push_back(b);
         }
     }
 
@@ -477,6 +477,22 @@ bool D3D12App::Initialize(HWND hwnd) {
 
        
 
+        // A static high-resolution sphere provides a repeatable mesh shader workload.
+        if (m_objects.size() < kMaxObjects) {
+            SceneObject sphere = CreateUVSphere(180.0f, 256, 128);
+            XMStoreFloat4x4(&sphere.world, XMMatrixTranslation(0.0f, SampleHeightWorld(0.0f, 0.0f) + 250.0f, 0.0f));
+            sphere.materials[0].textureIndex = m_defaultBlockSrv;
+            auto meshlets = BuildMeshlets(sphere.indices, sphere.vertices.size());
+            char info[256];
+            sprintf_s(info, "[Mesh] vertices=%zu triangles=%zu meshlets=%zu\n", sphere.vertices.size(), sphere.indices.size()/3, meshlets.meshlets.size());
+            OutputDebugStringA(info);
+            CreateMeshBuffers(sphere);
+            if (m_meshPipeline.Initialize(m_device.Get())) {
+                m_meshPipeline.Upload(m_device.Get(), meshlets);
+                m_meshObject = (UINT)m_objects.size();
+            } else OutputDebugStringA("[Mesh] Mesh shaders unavailable; using indexed rendering\n");
+            m_objects.push_back(std::move(sphere));
+        }
         if (m_objects.empty()) {
             OutputDebugStringA("[Scene] No models loaded\n");
             return false;
@@ -896,6 +912,8 @@ void D3D12App::RenderFrame() {
         auto EmitObject = [&](UINT o) {
             auto& obj = m_objects[o];
             RenderingSystem::RenderData rd = {};
+            rd.meshPipeline = (o == m_meshObject) ? &m_meshPipeline : nullptr;
+            rd.meshletColors = m_meshletColors;
             rd.vertexBuffer = obj.vertexBuffer.Get();
             rd.indexBuffer = obj.indexBuffer.Get();
             rd.indexCount = obj.indexCount;
@@ -1204,6 +1222,17 @@ void D3D12App::OnMouseMove(int x, int y) {
 }
 
 void D3D12App::OnKeyDown(WPARAM wParam) {
+    if (wParam == 'Y') {
+        if (!m_meshColorKeyDown) {
+            m_meshletColors = !m_meshletColors;
+            OutputDebugStringA(m_meshletColors
+                ? (m_meshPipeline.Ready() ? "[Mesh] Meshlet visualization ON\n" : "[Mesh] Meshlet visualization ON (mesh pipeline unavailable)\n")
+                : "[Mesh] Meshlet visualization OFF\n");
+            if (m_taa) m_taa->InvalidateHistory();
+        }
+        m_meshColorKeyDown = true;
+        return;
+    }
     bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
     static bool s_warnedNoRT = false;
     if (shift && (wParam == 'C' || wParam == 'V' || wParam == 'B' ||
@@ -1334,6 +1363,7 @@ void D3D12App::OnKeyDown(WPARAM wParam) {
 }
 
 void D3D12App::OnKeyUp(WPARAM wParam) {
+    if (wParam == 'Y') { m_meshColorKeyDown = false; return; }
     switch (wParam) {
     case 'W': m_keyW = false; break;
     case 'S': m_keyS = false; break;

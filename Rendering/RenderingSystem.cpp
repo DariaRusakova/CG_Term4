@@ -1115,6 +1115,15 @@ void RenderingSystem::Render(ID3D12GraphicsCommandList* cmdList,
         const RenderData& rd = objects[objIdx];
         if (!rd.vertexBuffer || !rd.indexBuffer) continue;
 
+        if (rd.meshPipeline && rd.meshPipeline->Ready()) {
+            auto texture = rd.modelSrvHeap->GetGPUDescriptorHandleForHeapStart();
+            if (rd.materials && rd.numMaterials && rd.materials[0].textureIndex >= 0)
+                texture.ptr += UINT64(rd.materials[0].textureIndex) * rd.srvDescriptorSize;
+            rd.meshPipeline->Draw(cmdList, rd.vertexBuffer, rd.cbvAddress, texture, rd.meshletColors);
+            cmdList->SetGraphicsRootSignature(geometryRootSig);
+            cmdList->SetPipelineState(geometryPSO);
+            continue;
+        }
         cmdList->SetGraphicsRootConstantBufferView(0, rd.cbvAddress);
 
         D3D12_VERTEX_BUFFER_VIEW vbv;

@@ -163,6 +163,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_geometryPSO;
 
     std::unique_ptr<RenderingSystem> m_renderingSystem;
+    MeshPipeline m_meshPipeline;
+    UINT m_meshObject = UINT_MAX;
+    bool m_meshletColors = false;
+    bool m_meshColorKeyDown = false;
 
     Microsoft::WRL::ComPtr<ID3D12Device> m_device;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> m_commandQueue;

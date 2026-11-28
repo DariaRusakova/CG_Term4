@@ -20,6 +20,7 @@ set(SOURCES
     Terrain/TerrainConfig.cpp
     Rendering/GBuffer.cpp
     Rendering/RenderingSystem.cpp
+    Rendering/MeshPipeline.cpp
     Rendering/Light.cpp
     Shadows/ShadowMap.cpp
     Shadows/TAA.cpp 
@@ -56,6 +57,7 @@ add_custom_command(TARGET D3D12SponzaRenderer POST_BUILD
         ${CMAKE_CURRENT_SOURCE_DIR}/assets
         $<TARGET_FILE_DIR:D3D12SponzaRenderer>/assets
 )
+
 
 add_custom_command(TARGET D3D12SponzaRenderer POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
